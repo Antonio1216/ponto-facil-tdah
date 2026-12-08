@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -35,7 +36,14 @@ class TelaPontoManual extends StatefulWidget {
 
 class _TelaPontoManualState extends State<TelaPontoManual> {
   DateTime _dataSelecionada = DateTime.now();
+
+  // Mapa: "YYYY-MM-DD" -> Lista de 6 strings ("HH:mm" ou "")
   Map<String, List<String>> _registros = {};
+
+  // Lista de datas "YYYY-MM-DD" marcadas como falta/folga integral a compensar
+  Set<String> _diasFalta = {};
+
+  // Carga horária diária padrão em minutos (480 = 08:00 | 528 = 08:48 | 360 = 06:00)
   int _metaDiariaMinutos = 480;
   bool _mostrarTurnoExtra = false;
   bool _carregando = true;
@@ -49,6 +57,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   Future<void> _carregarDados() async {
     final prefs = await SharedPreferences.getInstance();
     final jsonString = prefs.getString('registros_ponto_v1');
+    final faltasLista = prefs.getStringList('dias_falta_v1');
     final metaSalva = prefs.getInt('meta_diaria_minutos');
 
     if (jsonString != null) {
@@ -56,6 +65,10 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       _registros = decodificado.map(
         (key, value) => MapEntry(key, List<String>.from(value)),
       );
+    }
+
+    if (faltasLista != null) {
+      _diasFalta = faltasLista.toSet();
     }
 
     if (metaSalva != null) {
@@ -71,6 +84,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   Future<void> _salvarDados() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('registros_ponto_v1', jsonEncode(_registros));
+    await prefs.setStringList('dias_falta_v1', _diasFalta.toList());
     await prefs.setInt('meta_diaria_minutos', _metaDiariaMinutos);
   }
 
@@ -101,6 +115,20 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
         _registros.remove(chave);
       } else {
         _registros[chave] = listaAtual;
+        _diasFalta.remove(chave); // Remove marcação de falta se houver batida
+      }
+    });
+    _salvarDados();
+  }
+
+  void _alternarDiaFalta() {
+    final chave = _chaveData(_dataSelecionada);
+    setState(() {
+      if (_diasFalta.contains(chave)) {
+        _diasFalta.remove(chave);
+      } else {
+        _registros.remove(chave);
+        _diasFalta.add(chave);
       }
     });
     _salvarDados();
@@ -148,20 +176,42 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     return null;
   }
 
-  int _calcularSaldoMensal() {
-    int saldoTotal = 0;
+  // Calcula separadamente: positivos (+), negativos (-) e soma para compensar
+  Map<String, int> _calcularResumoMensal() {
+    int positivos = 0;
+    int negativos = 0;
     final prefixoMes =
         '${_dataSelecionada.year}-${_dataSelecionada.month.toString().padLeft(2, '0')}-';
 
-    _registros.forEach((chave, marcacoes) {
-      if (chave.startsWith(prefixoMes)) {
+    final Set<String> todasChaves = {
+      ..._registros.keys.where((k) => k.startsWith(prefixoMes)),
+      ..._diasFalta.where((k) => k.startsWith(prefixoMes)),
+    };
+
+    for (final chave in todasChaves) {
+      if (_diasFalta.contains(chave)) {
+        negativos += _metaDiariaMinutos;
+        continue;
+      }
+      final marcacoes = _registros[chave];
+      if (marcacoes != null) {
         final trabalhado = _calcularMinutosTrabalhados(marcacoes);
         if (trabalhado > 0) {
-          saldoTotal += (trabalhado - _metaDiariaMinutos);
+          final diff = trabalhado - _metaDiariaMinutos;
+          if (diff > 0) {
+            positivos += diff;
+          } else if (diff < 0) {
+            negativos += diff.abs();
+          }
         }
       }
-    });
-    return saldoTotal;
+    }
+
+    return {
+      'positivos': positivos,
+      'negativos': negativos,
+      'liquido': positivos - negativos,
+    };
   }
 
   void _mudarDia(int dias) {
@@ -177,6 +227,19 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final ehHoje = data.year == hoje.year && data.month == hoje.month && data.day == hoje.day;
     final prefixo = ehHoje ? 'HOJE • ' : '';
     return '$prefixo${dias[data.weekday - 1]}, ${data.day.toString().padLeft(2, '0')}/${data.month.toString().padLeft(2, '0')}';
+  }
+
+  void _alternarMetaDiaria() {
+    setState(() {
+      if (_metaDiariaMinutos == 480) {
+        _metaDiariaMinutos = 528; // 08h 48m (escala 5x2)
+      } else if (_metaDiariaMinutos == 528) {
+        _metaDiariaMinutos = 360; // 06h 00m
+      } else {
+        _metaDiariaMinutos = 480; // 08h 00m
+      }
+    });
+    _salvarDados();
   }
 
   void _abrirSeletorRapido(int indice, String titulo) {
@@ -331,6 +394,216 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     );
   }
 
+  void _abrirExtratoMensal() {
+    final resumo = _calcularResumoMensal();
+    final positivos = resumo['positivos']!;
+    final negativos = resumo['negativos']!;
+    final liquido = resumo['liquido']!;
+
+    final prefixoMes =
+        '${_dataSelecionada.year}-${_dataSelecionada.month.toString().padLeft(2, '0')}-';
+
+    final List<String> chavesMes = {
+      ..._registros.keys.where((k) => k.startsWith(prefixoMes)),
+      ..._diasFalta.where((k) => k.startsWith(prefixoMes)),
+    }.toList()
+      ..sort();
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF181818),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (context) {
+        return DraggableScrollableSheet(
+          initialChildSize: 0.78,
+          minChildSize: 0.5,
+          maxChildSize: 0.92,
+          expand: false,
+          builder: (context, scrollController) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
+              child: Column(
+                children: [
+                  Container(
+                    width: 40,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.white24,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'Extrato ${_dataSelecionada.month.toString().padLeft(2, '0')}/${_dataSelecionada.year}',
+                        style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
+                      ),
+                      TextButton.icon(
+                        icon: const Icon(Icons.copy, size: 18),
+                        label: const Text('Copiar'),
+                        onPressed: () {
+                          final buffer = StringBuffer();
+                          buffer.writeln(
+                              '📊 *Resumo de Ponto (${_dataSelecionada.month.toString().padLeft(2, '0')}/${_dataSelecionada.year})*');
+                          buffer.writeln(
+                              '✅ Positivos: ${_deMinutosParaTexto(positivos, mostrarSinal: true)}');
+                          buffer.writeln(
+                              '🔻 Negativos: -${_deMinutosParaTexto(negativos)}');
+                          buffer.writeln(
+                              '⚖️ Soma para Compensar: ${_deMinutosParaTexto(liquido, mostrarSinal: true)}');
+                          buffer.writeln('---');
+                          for (final c in chavesMes) {
+                            final dia = c.split('-').last;
+                            if (_diasFalta.contains(c)) {
+                              buffer.writeln(
+                                  'Dia $dia: Falta/Folga (-${_deMinutosParaTexto(_metaDiariaMinutos)})');
+                            } else {
+                              final trab = _calcularMinutosTrabalhados(_registros[c]!);
+                              if (trab > 0) {
+                                final diff = trab - _metaDiariaMinutos;
+                                buffer.writeln(
+                                    'Dia $dia: ${_deMinutosParaTexto(trab)} (${_deMinutosParaTexto(diff, mostrarSinal: true)})');
+                              }
+                            }
+                          }
+                          Clipboard.setData(ClipboardData(text: buffer.toString()));
+                          Navigator.pop(context);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Resumo copiado para colar no WhatsApp!'),
+                              backgroundColor: Color(0xFF00C853),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  // Resumo Positivo / Negativo / Compensar
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF222222),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: Colors.white12),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceAround,
+                      children: [
+                        _colunaResumo(
+                          'Positivos (+)',
+                          positivos > 0 ? '+${_deMinutosParaTexto(positivos)}' : '00h 00m',
+                          const Color(0xFF00E676),
+                        ),
+                        _colunaResumo(
+                          'Negativos (-)',
+                          negativos > 0 ? '-${_deMinutosParaTexto(negativos)}' : '00h 00m',
+                          Colors.redAccent,
+                        ),
+                        _colunaResumo(
+                          liquido < 0 ? 'A Compensar' : 'Saldo Final',
+                          _deMinutosParaTexto(liquido, mostrarSinal: true),
+                          liquido >= 0 ? const Color(0xFF40C4FF) : Colors.amberAccent,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Expanded(
+                    child: chavesMes.isEmpty
+                        ? const Center(
+                            child: Text(
+                              'Nenhum registro lançado neste mês.',
+                              style: TextStyle(color: Colors.white54),
+                            ),
+                          )
+                        : ListView.separated(
+                            controller: scrollController,
+                            itemCount: chavesMes.length,
+                            separatorBuilder: (_, __) => const Divider(color: Colors.white10),
+                            itemBuilder: (context, idx) {
+                              final chave = chavesMes[idx];
+                              final partes = chave.split('-');
+                              final dataFmt = '${partes[2]}/${partes[1]}';
+                              final ehFalta = _diasFalta.contains(chave);
+
+                              if (ehFalta) {
+                                return ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  title: Text('Dia $dataFmt • Falta / A Compensar',
+                                      style: const TextStyle(fontWeight: FontWeight.bold)),
+                                  subtitle: const Text('Jornada integral em débito',
+                                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                                  trailing: Text(
+                                    '-${_deMinutosParaTexto(_metaDiariaMinutos)}',
+                                    style: const TextStyle(
+                                      color: Colors.redAccent,
+                                      fontWeight: FontWeight.w900,
+                                      fontSize: 15,
+                                    ),
+                                  ),
+                                );
+                              }
+
+                              final lista = _registros[chave] ?? [];
+                              final trab = _calcularMinutosTrabalhados(lista);
+                              final diff = trab > 0 ? (trab - _metaDiariaMinutos) : 0;
+
+                              return ListTile(
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                onTap: () {
+                                  setState(() {
+                                    _dataSelecionada = DateTime(
+                                      int.parse(partes[0]),
+                                      int.parse(partes[1]),
+                                      int.parse(partes[2]),
+                                    );
+                                    _verificarTurnoExtraNaData();
+                                  });
+                                  Navigator.pop(context);
+                                },
+                                title: Text(
+                                  'Dia $dataFmt • Trabalhado: ${_deMinutosParaTexto(trab)}',
+                                  style: const TextStyle(fontWeight: FontWeight.bold),
+                                ),
+                                subtitle: Text(
+                                  lista.where((e) => e.isNotEmpty).join('  |  '),
+                                  style: const TextStyle(color: Colors.white54, fontSize: 12),
+                                ),
+                                trailing: Text(
+                                  trab == 0
+                                      ? 'Incompleto'
+                                      : _deMinutosParaTexto(diff, mostrarSinal: true),
+                                  style: TextStyle(
+                                    color: trab == 0
+                                        ? Colors.amberAccent
+                                        : (diff >= 0
+                                            ? const Color(0xFF00E676)
+                                            : Colors.redAccent),
+                                    fontWeight: FontWeight.w900,
+                                    fontSize: 15,
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   Widget _botaoAjuste(String texto, VoidCallback onTap) {
     return InkWell(
       onTap: onTap,
@@ -353,15 +626,32 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
+    final chaveHoje = _chaveData(_dataSelecionada);
+    final diaMarcadoFalta = _diasFalta.contains(chaveHoje);
     final marcacoes = _obterMarcacoesDoDia(_dataSelecionada);
     final trabalhadoMin = _calcularMinutosTrabalhados(marcacoes);
     final intervaloMin = _calcularMinutosIntervalo(marcacoes);
-    final saldoDiaMin = trabalhadoMin > 0 ? (trabalhadoMin - _metaDiariaMinutos) : 0;
-    final saldoMesMin = _calcularSaldoMensal();
 
-    final temPendencia = (marcacoes[0].isNotEmpty && marcacoes[1].isEmpty) ||
-        (marcacoes[2].isNotEmpty && marcacoes[3].isEmpty) ||
-        (marcacoes[4].isNotEmpty && marcacoes[5].isEmpty);
+    final int saldoDiaMin;
+    if (diaMarcadoFalta) {
+      saldoDiaMin = -_metaDiariaMinutos;
+    } else if (trabalhadoMin > 0) {
+      saldoDiaMin = trabalhadoMin - _metaDiariaMinutos;
+    } else {
+      saldoDiaMin = 0;
+    }
+
+    final resumoMes = _calcularResumoMensal();
+    final positivosMes = resumoMes['positivos']!;
+    final negativosMes = resumoMes['negativos']!;
+    final liquidoMes = resumoMes['liquido']!;
+
+    final temPendencia = !diaMarcadoFalta &&
+        ((marcacoes[0].isNotEmpty && marcacoes[1].isEmpty) ||
+            (marcacoes[2].isNotEmpty && marcacoes[3].isEmpty) ||
+            (marcacoes[4].isNotEmpty && marcacoes[5].isEmpty));
+
+    final diaVazio = marcacoes.every((e) => e.isEmpty);
 
     return Scaffold(
       appBar: AppBar(
@@ -369,16 +659,16 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
         elevation: 0,
         title: const Text('Ponto Fácil TDAH', style: TextStyle(fontWeight: FontWeight.bold)),
         actions: [
+          IconButton(
+            tooltip: 'Extrato do Mês',
+            icon: const Icon(Icons.receipt_long_rounded, color: Color(0xFF40C4FF)),
+            onPressed: _abrirExtratoMensal,
+          ),
           TextButton.icon(
-            onPressed: () {
-              setState(() {
-                _metaDiariaMinutos = _metaDiariaMinutos == 480 ? 528 : 480;
-              });
-              _salvarDados();
-            },
+            onPressed: _alternarMetaDiaria,
             icon: const Icon(Icons.tune, size: 18, color: Colors.amberAccent),
             label: Text(
-              'Meta: ${_deMinutosParaTexto(_metaDiariaMinutos)}',
+              _deMinutosParaTexto(_metaDiariaMinutos),
               style: const TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold),
             ),
           ),
@@ -386,9 +676,10 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       ),
       body: Column(
         children: [
+          // Seletor de Data
           Container(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
             decoration: BoxDecoration(
               color: const Color(0xFF1E1E1E),
               borderRadius: BorderRadius.circular(16),
@@ -397,7 +688,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 IconButton(
-                  icon: const Icon(Icons.chevron_left, size: 32),
+                  icon: const Icon(Icons.chevron_left, size: 30),
                   onPressed: () => _mudarDia(-1),
                 ),
                 GestureDetector(
@@ -417,19 +708,21 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                   },
                   child: Text(
                     _formatarDataTopo(_dataSelecionada),
-                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                    style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
                   ),
                 ),
                 IconButton(
-                  icon: const Icon(Icons.chevron_right, size: 32),
+                  icon: const Icon(Icons.chevron_right, size: 30),
                   onPressed: () => _mudarDia(1),
                 ),
               ],
             ),
           ),
+
+          // Card Principal do Dia
           Container(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            padding: const EdgeInsets.all(18),
+            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
               gradient: const LinearGradient(
                 colors: [Color(0xFF1F2937), Color(0xFF111827)],
@@ -438,42 +731,49 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
               ),
               borderRadius: BorderRadius.circular(20),
               border: Border.all(
-                color: temPendencia ? Colors.amberAccent.withOpacity(0.6) : Colors.white12,
+                color: diaMarcadoFalta
+                    ? Colors.redAccent
+                    : (temPendencia ? Colors.amberAccent : Colors.white12),
               ),
             ),
             child: Column(
               children: [
-                const Text(
-                  'TOTAL TRABALHADO NO DIA',
-                  style: TextStyle(fontSize: 12, letterSpacing: 1.2, color: Colors.white60),
-                ),
-                const SizedBox(height: 4),
                 Text(
-                  _deMinutosParaTexto(trabalhadoMin),
-                  style: const TextStyle(
-                    fontSize: 42,
+                  diaMarcadoFalta ? 'DIA MARCADO A COMPENSAR' : 'TOTAL TRABALHADO NO DIA',
+                  style: TextStyle(
+                    fontSize: 11,
+                    letterSpacing: 1.2,
+                    color: diaMarcadoFalta ? Colors.redAccent : Colors.white60,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  diaMarcadoFalta ? '00h 00m' : _deMinutosParaTexto(trabalhadoMin),
+                  style: TextStyle(
+                    fontSize: 38,
                     fontWeight: FontWeight.w900,
-                    color: Colors.white,
+                    color: diaMarcadoFalta ? Colors.white38 : Colors.white,
                   ),
                 ),
                 if (temPendencia)
                   const Padding(
-                    padding: EdgeInsets.only(top: 4),
+                    padding: EdgeInsets.only(top: 2),
                     child: Text(
                       '⚠️ Falta preencher uma saída para fechar o cálculo',
                       style: TextStyle(color: Colors.amberAccent, fontSize: 12),
                     ),
                   ),
-                const Divider(height: 22, color: Colors.white12),
+                const Divider(height: 18, color: Colors.white12),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceAround,
                   children: [
                     _miniIndicador(
                       'Saldo do Dia',
-                      trabalhadoMin == 0
+                      (trabalhadoMin == 0 && !diaMarcadoFalta)
                           ? '00h 00m'
                           : _deMinutosParaTexto(saldoDiaMin, mostrarSinal: true),
-                      saldoDiaMin >= 0 ? Colors.greenAccent : Colors.redAccent,
+                      saldoDiaMin >= 0 ? const Color(0xFF00E676) : Colors.redAccent,
                     ),
                     _miniIndicador(
                       'Intervalo',
@@ -487,65 +787,127 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
               ],
             ),
           ),
+
+          // Slots de Marcação
           Expanded(
             child: ListView(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
               children: [
                 Row(
                   children: [
                     Expanded(child: _cardMarcacao(0, '1ª Entrada', marcacoes[0], true)),
-                    const SizedBox(width: 12),
+                    const SizedBox(width: 10),
                     Expanded(child: _cardMarcacao(1, '1ª Saída (Almoço)', marcacoes[1], false)),
                   ],
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 10),
                 Row(
                   children: [
                     Expanded(child: _cardMarcacao(2, '2ª Entrada (Volta)', marcacoes[2], true)),
-                    const SizedBox(width: 12),
+                    const SizedBox(width: 10),
                     Expanded(child: _cardMarcacao(3, '2ª Saída (Fim)', marcacoes[3], false)),
                   ],
                 ),
                 if (_mostrarTurnoExtra) ...[
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   Row(
                     children: [
                       Expanded(child: _cardMarcacao(4, 'Entrada Extra', marcacoes[4], true)),
-                      const SizedBox(width: 12),
+                      const SizedBox(width: 10),
                       Expanded(child: _cardMarcacao(5, 'Saída Extra', marcacoes[5], false)),
                     ],
                   ),
                 ] else
-                  TextButton.icon(
-                    onPressed: () => setState(() => _mostrarTurnoExtra = true),
-                    icon: const Icon(Icons.add_circle_outline, size: 18),
-                    label: const Text('Adicionar Turno Extra'),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      TextButton.icon(
+                        onPressed: () => setState(() => _mostrarTurnoExtra = true),
+                        icon: const Icon(Icons.add_circle_outline, size: 17),
+                        label: const Text('Turno Extra', style: TextStyle(fontSize: 13)),
+                      ),
+                      if (diaVazio)
+                        TextButton.icon(
+                          onPressed: _alternarDiaFalta,
+                          icon: Icon(
+                            diaMarcadoFalta ? Icons.check_box : Icons.event_busy_rounded,
+                            size: 17,
+                            color: Colors.redAccent,
+                          ),
+                          label: Text(
+                            diaMarcadoFalta
+                                ? 'Desmarcar Falta'
+                                : 'Falta (-${_deMinutosParaTexto(_metaDiariaMinutos)})',
+                            style: const TextStyle(color: Colors.redAccent, fontSize: 13),
+                          ),
+                        ),
+                    ],
                   ),
               ],
             ),
           ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-            decoration: const BoxDecoration(
-              color: Color(0xFF1A1A1A),
-              border: Border(top: BorderSide(color: Colors.white12)),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Text(
-                  'Saldo Acumulado no Mês:',
-                  style: TextStyle(fontSize: 15, color: Colors.white70, fontWeight: FontWeight.w600),
-                ),
-                Text(
-                  _deMinutosParaTexto(saldoMesMin, mostrarSinal: true),
-                  style: TextStyle(
-                    fontSize: 19,
-                    fontWeight: FontWeight.w900,
-                    color: saldoMesMin >= 0 ? const Color(0xFF00E676) : Colors.redAccent,
+
+          // Rodapé Completo: Positivos (+), Negativos (-) e Soma para Compensar
+          InkWell(
+            onTap: _abrirExtratoMensal,
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+              decoration: const BoxDecoration(
+                color: Color(0xFF1A1A1A),
+                border: Border(top: BorderSide(color: Colors.white12)),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _colunaResumo(
+                          'POSITIVOS (+)',
+                          positivosMes > 0 ? '+${_deMinutosParaTexto(positivosMes)}' : '00h 00m',
+                          const Color(0xFF00E676),
+                        ),
+                      ),
+                      Container(width: 1, height: 32, color: Colors.white12),
+                      Expanded(
+                        child: _colunaResumo(
+                          'NEGATIVOS (-)',
+                          negativosMes > 0 ? '-${_deMinutosParaTexto(negativosMes)}' : '00h 00m',
+                          Colors.redAccent,
+                        ),
+                      ),
+                      Container(width: 1, height: 32, color: Colors.white12),
+                      Expanded(
+                        child: _colunaResumo(
+                          liquidoMes < 0 ? 'COMPENSAR' : 'SALDO FINAL',
+                          _deMinutosParaTexto(liquidoMes, mostrarSinal: true),
+                          liquidoMes < 0
+                              ? Colors.amberAccent
+                              : (liquidoMes > 0 ? const Color(0xFF40C4FF) : Colors.white),
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-              ],
+                  const SizedBox(height: 6),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        liquidoMes < 0
+                            ? '⚠️ Falta compensar ${_deMinutosParaTexto(liquidoMes.abs())} • Toque p/ extrato'
+                            : (liquidoMes > 0
+                                ? '✅ Crédito de ${_deMinutosParaTexto(liquidoMes)} • Toque p/ extrato'
+                                : '⚖️ Banco zerado (tudo compensado) • Toque p/ extrato'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: liquidoMes < 0 ? Colors.amberAccent : Colors.white60,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
         ],
@@ -553,12 +915,28 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     );
   }
 
+  Widget _colunaResumo(String titulo, String valor, Color cor) {
+    return Column(
+      children: [
+        Text(
+          titulo,
+          style: const TextStyle(fontSize: 10, letterSpacing: 0.8, color: Colors.white54),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          valor,
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: cor),
+        ),
+      ],
+    );
+  }
+
   Widget _miniIndicador(String label, String valor, Color cor) {
     return Column(
       children: [
-        Text(label, style: const TextStyle(fontSize: 12, color: Colors.white54)),
+        Text(label, style: const TextStyle(fontSize: 11, color: Colors.white54)),
         const SizedBox(height: 2),
-        Text(valor, style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: cor)),
+        Text(valor, style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: cor)),
       ],
     );
   }
@@ -571,12 +949,12 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       onTap: () => _abrirSeletorRapido(indice, titulo),
       borderRadius: BorderRadius.circular(16),
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 14),
+        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 14),
         decoration: BoxDecoration(
           color: const Color(0xFF1E1E1E),
           borderRadius: BorderRadius.circular(16),
           border: Border.all(
-            color: preenchido ? corDestaque.withOpacity(0.5) : Colors.white10,
+            color: preenchido ? corDestaque : Colors.white10,
             width: preenchido ? 1.5 : 1,
           ),
         ),
@@ -587,7 +965,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
               children: [
                 Icon(
                   ehEntrada ? Icons.login_rounded : Icons.logout_rounded,
-                  size: 16,
+                  size: 15,
                   color: preenchido ? corDestaque : Colors.white38,
                 ),
                 const SizedBox(width: 6),
@@ -600,11 +978,11 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                 ),
               ],
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 6),
             Text(
               preenchido ? valor : '--:--',
               style: TextStyle(
-                fontSize: 28,
+                fontSize: 26,
                 fontWeight: FontWeight.w900,
                 color: preenchido ? Colors.white : Colors.white24,
               ),
