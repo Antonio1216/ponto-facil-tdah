@@ -44,14 +44,18 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   // Datas "YYYY-MM-DD" marcadas como falta/folga integral a compensar
   Set<String> _diasFalta = {};
 
+  // Datas "YYYY-MM-DD" onde o usuário desativou manualmente o almoço automático
+  Set<String> _diasSemAlmoco = {};
+
   // Meta diária em minutos (480 = 08:00 | 528 = 08:48 | 360 = 06:00)
   int _metaDiariaMinutos = 480;
 
-  // Desconto automático de almoço em minutos (0 = sem desconto / turno direto)
-  int _descontoAlmocoMinutos = 0;
-
   bool _mostrarTurnoExtra = false;
   bool _carregando = true;
+
+  // Janela fixa do Acordo Coletivo: 12:00 (720m) às 13:30 (810m) = 90m
+  static const int _inicioAlmocoMin = 12 * 60; // 12:00
+  static const int _fimAlmocoMin = 13 * 60 + 30; // 13:30
 
   @override
   void initState() {
@@ -63,8 +67,8 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final prefs = await SharedPreferences.getInstance();
     final jsonString = prefs.getString('registros_ponto_v1');
     final faltasLista = prefs.getStringList('dias_falta_v1');
+    final semAlmocoLista = prefs.getStringList('dias_sem_almoco_v1');
     final metaSalva = prefs.getInt('meta_diaria_minutos');
-    final almocoSalvo = prefs.getInt('desconto_almoco_minutos');
 
     if (jsonString != null) {
       final Map<String, dynamic> decodificado = jsonDecode(jsonString);
@@ -77,12 +81,12 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       _diasFalta = faltasLista.toSet();
     }
 
-    if (metaSalva != null) {
-      _metaDiariaMinutos = metaSalva;
+    if (semAlmocoLista != null) {
+      _diasSemAlmoco = semAlmocoLista.toSet();
     }
 
-    if (almocoSalvo != null) {
-      _descontoAlmocoMinutos = almocoSalvo;
+    if (metaSalva != null) {
+      _metaDiariaMinutos = metaSalva;
     }
 
     setState(() {
@@ -95,8 +99,8 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('registros_ponto_v1', jsonEncode(_registros));
     await prefs.setStringList('dias_falta_v1', _diasFalta.toList());
+    await prefs.setStringList('dias_sem_almoco_v1', _diasSemAlmoco.toList());
     await prefs.setInt('meta_diaria_minutos', _metaDiariaMinutos);
-    await prefs.setInt('desconto_almoco_minutos', _descontoAlmocoMinutos);
   }
 
   String _chaveData(DateTime data) {
@@ -109,7 +113,6 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   List<String> _obterMarcacoesDoDia(DateTime data) {
     final chave = _chaveData(data);
     final lista = List<String>.from(_registros[chave] ?? ['', '', '', '', '', '']);
-    // Compatibilidade caso existam dados da versão anterior de 4 batidas
     if (lista[1].isEmpty && lista[2].isEmpty && lista[3].isNotEmpty) {
       lista[1] = lista[3];
       lista[3] = '';
@@ -151,6 +154,18 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     _salvarDados();
   }
 
+  void _alternarAlmocoNoDia() {
+    final chave = _chaveData(_dataSelecionada);
+    setState(() {
+      if (_diasSemAlmoco.contains(chave)) {
+        _diasSemAlmoco.remove(chave);
+      } else {
+        _diasSemAlmoco.add(chave);
+      }
+    });
+    _salvarDados();
+  }
+
   int? _paraMinutos(String horario) {
     if (horario.isEmpty || !horario.contains(':')) return null;
     final partes = horario.split(':');
@@ -160,12 +175,49 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     return h * 60 + m;
   }
 
+  String _minutosParaHora(int totalMinutos) {
+    final ajustado = totalMinutos % (24 * 60);
+    final h = (ajustado ~/ 60).toString().padLeft(2, '0');
+    final m = (ajustado % 60).toString().padLeft(2, '0');
+    return '$h:$m';
+  }
+
   String _deMinutosParaTexto(int totalMinutos, {bool mostrarSinal = false}) {
     final sinal = totalMinutos < 0 ? '-' : (mostrarSinal && totalMinutos > 0 ? '+' : '');
     final absMin = totalMinutos.abs();
     final h = (absMin ~/ 60).toString().padLeft(2, '0');
     final m = (absMin % 60).toString().padLeft(2, '0');
     return '$sinal${h}h ${m}m';
+  }
+
+  // Retorna o intervalo automático (12:00 às 13:30) aplicável ao dia
+  Map<String, dynamic> _obterInfoAlmocoAutomatico(String chave, List<String> marcacoes) {
+    if (_diasSemAlmoco.contains(chave)) {
+      return {'ativo': false, 'minutos': 0, 'saida': '', 'retorno': ''};
+    }
+
+    final ent = _paraMinutos(marcacoes[0]);
+    final sai = _paraMinutos(marcacoes[1]);
+
+    if (ent == null || sai == null) {
+      return {'ativo': false, 'minutos': 0, 'saida': '12:00', 'retorno': '13:30'};
+    }
+
+    final int saiAjustada = sai < ent ? sai + 24 * 60 : sai;
+    final int inicioSobreposicao = ent > _inicioAlmocoMin ? ent : _inicioAlmocoMin;
+    final int fimSobreposicao = saiAjustada < _fimAlmocoMin ? saiAjustada : _fimAlmocoMin;
+    final int desconto = fimSobreposicao - inicioSobreposicao;
+
+    if (desconto <= 0) {
+      return {'ativo': false, 'minutos': 0, 'saida': '', 'retorno': ''};
+    }
+
+    return {
+      'ativo': true,
+      'minutos': desconto,
+      'saida': _minutosParaHora(inicioSobreposicao),
+      'retorno': _minutosParaHora(fimSobreposicao),
+    };
   }
 
   int _calcularMinutosBrutos(List<String> marcacoes) {
@@ -182,14 +234,29 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     return total;
   }
 
-  int _calcularMinutosLiquidos(List<String> marcacoes) {
+  int _calcularMinutosLiquidos(String chave, List<String> marcacoes) {
     final bruto = _calcularMinutosBrutos(marcacoes);
     if (bruto == 0) return 0;
-    // Aplica desconto automático de almoço apenas se configurado e jornada > 5h (300m)
-    if (_descontoAlmocoMinutos > 0 && bruto > 300) {
-      return bruto - _descontoAlmocoMinutos;
+    final almoco = _obterInfoAlmocoAutomatico(chave, marcacoes);
+    final desconto = almoco['minutos'] as int;
+    return bruto > desconto ? (bruto - desconto) : 0;
+  }
+
+  // Monta a linha completa das batidas oficiais (incluindo 12:00 e 13:30 automáticos)
+  List<String> _obterBatidasCompletas(String chave, List<String> marcacoes) {
+    final List<String> resultado = [];
+    if (marcacoes[0].isNotEmpty) resultado.add(marcacoes[0]);
+
+    final almoco = _obterInfoAlmocoAutomatico(chave, marcacoes);
+    if (almoco['ativo'] == true) {
+      resultado.add('${almoco['saida']} (Auto)');
+      resultado.add('${almoco['retorno']} (Auto)');
     }
-    return bruto;
+
+    if (marcacoes[1].isNotEmpty) resultado.add(marcacoes[1]);
+    if (marcacoes[2].isNotEmpty) resultado.add(marcacoes[2]);
+    if (marcacoes[3].isNotEmpty) resultado.add(marcacoes[3]);
+    return resultado;
   }
 
   Map<String, int> _calcularResumoMensal() {
@@ -209,7 +276,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
         continue;
       }
       if (_registros.containsKey(chave)) {
-        final trabalhado = _calcularMinutosLiquidos(_registros[chave]!);
+        final trabalhado = _calcularMinutosLiquidos(chave, _registros[chave]!);
         if (trabalhado > 0) {
           final diff = trabalhado - _metaDiariaMinutos;
           if (diff > 0) {
@@ -256,23 +323,6 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     _salvarDados();
   }
 
-  void _alternarDescontoAlmoco() {
-    setState(() {
-      if (_descontoAlmocoMinutos == 0) {
-        _descontoAlmocoMinutos = 60; // -01h 00m
-      } else if (_descontoAlmocoMinutos == 60) {
-        _descontoAlmocoMinutos = 75; // -01h 15m
-      } else if (_descontoAlmocoMinutos == 75) {
-        _descontoAlmocoMinutos = 90; // -01h 30m
-      } else if (_descontoAlmocoMinutos == 90) {
-        _descontoAlmocoMinutos = 30; // -00h 30m
-      } else {
-        _descontoAlmocoMinutos = 0; // Direto (sem desconto)
-      }
-    });
-    _salvarDados();
-  }
-
   void _abrirSeletorRapido(int indice, String titulo) {
     final marcacoes = _obterMarcacoesDoDia(_dataSelecionada);
     String valorAtual = marcacoes[indice];
@@ -301,9 +351,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
               final mins = _paraMinutos(valorAtual) ?? 480;
               int ajustado = (mins + delta) % (24 * 60);
               if (ajustado < 0) ajustado += 24 * 60;
-              final h = (ajustado ~/ 60).toString().padLeft(2, '0');
-              final m = (ajustado % 60).toString().padLeft(2, '0');
-              aplicarHorario('$h:$m');
+              aplicarHorario(_minutosParaHora(ajustado));
             }
 
             return Padding(
@@ -365,7 +413,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                               '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}');
                         },
                       ),
-                      ...['07:00', '08:00', '13:00', '14:00', '16:00', '17:00', '18:00'].map(
+                      ...['07:30', '08:00', '08:30', '17:00', '17:30', '18:00', '18:18'].map(
                         (hora) => ActionChip(
                           label: Text(hora, style: const TextStyle(fontWeight: FontWeight.bold)),
                           backgroundColor: const Color(0xFF2C2C2C),
@@ -480,7 +528,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                         onPressed: () {
                           final buffer = StringBuffer();
                           buffer.writeln(
-                              '📊 *Resumo de Ponto (${_dataSelecionada.month.toString().padLeft(2, '0')}/${_dataSelecionada.year})*');
+                              '📊 *Espelho de Ponto (${_dataSelecionada.month.toString().padLeft(2, '0')}/${_dataSelecionada.year})*');
                           buffer.writeln(
                               '✅ Positivos: ${_deMinutosParaTexto(positivos, mostrarSinal: true)}');
                           buffer.writeln(
@@ -494,13 +542,15 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                               buffer.writeln(
                                   'Dia $dia: Falta (-${_deMinutosParaTexto(_metaDiariaMinutos)})');
                             } else {
-                              final trab = _calcularMinutosLiquidos(_registros[c]!);
+                              final lista = _registros[c]!;
+                              final trab = _calcularMinutosLiquidos(c, lista);
                               if (trab > 0) {
                                 final diff = trab - _metaDiariaMinutos;
-                                final horas =
-                                    _registros[c]!.where((e) => e.isNotEmpty).join(' às ');
+                                final batidas = _obterBatidasCompletas(c, lista)
+                                    .map((e) => e.replaceAll(' (Auto)', ''))
+                                    .join(' | ');
                                 buffer.writeln(
-                                    'Dia $dia ($horas): ${_deMinutosParaTexto(trab)} (${_deMinutosParaTexto(diff, mostrarSinal: true)})');
+                                    'Dia $dia [$batidas]: ${_deMinutosParaTexto(trab)} (${_deMinutosParaTexto(diff, mostrarSinal: true)})');
                               }
                             }
                           }
@@ -508,7 +558,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                           Navigator.pop(context);
                           ScaffoldMessenger.of(context).showSnackBar(
                             const SnackBar(
-                              content: Text('Resumo copiado para colar no WhatsApp!'),
+                              content: Text('Espelho copiado com horários de almoço incluídos!'),
                               backgroundColor: Color(0xFF00C853),
                             ),
                           );
@@ -584,8 +634,9 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                               }
 
                               final lista = _registros[chave] ?? [];
-                              final trab = _calcularMinutosLiquidos(lista);
+                              final trab = _calcularMinutosLiquidos(chave, lista);
                               final diff = trab > 0 ? (trab - _metaDiariaMinutos) : 0;
+                              final batidasFmt = _obterBatidasCompletas(chave, lista).join(' ➔ ');
 
                               return ListTile(
                                 dense: true,
@@ -606,7 +657,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                                   style: const TextStyle(fontWeight: FontWeight.bold),
                                 ),
                                 subtitle: Text(
-                                  lista.where((e) => e.isNotEmpty).join('  ➔  '),
+                                  batidasFmt,
                                   style: const TextStyle(color: Colors.white54, fontSize: 12),
                                 ),
                                 trailing: Text(
@@ -660,9 +711,13 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
 
     final chaveHoje = _chaveData(_dataSelecionada);
     final diaMarcadoFalta = _diasFalta.contains(chaveHoje);
+    final almocoDesativadoHoje = _diasSemAlmoco.contains(chaveHoje);
     final marcacoes = _obterMarcacoesDoDia(_dataSelecionada);
-    final brutoMin = _calcularMinutosBrutos(marcacoes);
-    final trabalhadoMin = _calcularMinutosLiquidos(marcacoes);
+    final almocoInfo = _obterInfoAlmocoAutomatico(chaveHoje, marcacoes);
+    final almocoAtivo = almocoInfo['ativo'] == true;
+    final minutosAlmoco = almocoInfo['minutos'] as int;
+
+    final trabalhadoMin = _calcularMinutosLiquidos(chaveHoje, marcacoes);
 
     final int saldoDiaMin;
     if (diaMarcadoFalta) {
@@ -790,11 +845,6 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                     color: diaMarcadoFalta ? Colors.white38 : Colors.white,
                   ),
                 ),
-                if (_descontoAlmocoMinutos > 0 && brutoMin > 300 && !diaMarcadoFalta)
-                  Text(
-                    'Bruto: ${_deMinutosParaTexto(brutoMin)} (descontado ${_deMinutosParaTexto(_descontoAlmocoMinutos)})',
-                    style: const TextStyle(color: Colors.white54, fontSize: 11),
-                  ),
                 if (temPendencia)
                   const Padding(
                     padding: EdgeInsets.only(top: 4),
@@ -815,26 +865,28 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                       saldoDiaMin >= 0 ? const Color(0xFF00E676) : Colors.redAccent,
                     ),
                     InkWell(
-                      onTap: _alternarDescontoAlmoco,
+                      onTap: _alternarAlmocoNoDia,
                       borderRadius: BorderRadius.circular(10),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                         child: Column(
                           children: [
                             const Text(
-                              'Desc. Almoço (Toque)',
+                              'Acordo Coletivo (Toque)',
                               style: TextStyle(fontSize: 11, color: Colors.white54),
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              _descontoAlmocoMinutos == 0
-                                  ? '00m (Direto)'
-                                  : '-${_deMinutosParaTexto(_descontoAlmocoMinutos)}',
+                              almocoDesativadoHoje
+                                  ? 'Sem Almoço Hoje'
+                                  : (almocoAtivo
+                                      ? '${almocoInfo['saida']} às ${almocoInfo['retorno']} (-${_deMinutosParaTexto(minutosAlmoco)})'
+                                      : '12:00 às 13:30 (Auto)'),
                               style: TextStyle(
-                                fontSize: 15,
+                                fontSize: 14,
                                 fontWeight: FontWeight.bold,
-                                color: _descontoAlmocoMinutos == 0
-                                    ? Colors.white70
+                                color: almocoDesativadoHoje
+                                    ? Colors.white54
                                     : const Color(0xFF40C4FF),
                               ),
                             ),
@@ -848,7 +900,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
             ),
           ),
 
-          // Apenas 2 Cards Principais: ENTRADA e SAÍDA
+          // Cards Principais (Entrada e Saída) + Linha Automática do Dia
           Expanded(
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
@@ -860,6 +912,32 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                     Expanded(child: _cardMarcacao(1, 'Saída', marcacoes[1], false)),
                   ],
                 ),
+
+                // Faixa visual mostrando as 4 marcações oficiais geradas
+                if (almocoAtivo && !diaMarcadoFalta) ...[
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1A232E),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: const Color(0xFF40C4FF).withOpacity(0.35)),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        _etapaLinha('Ent', marcacoes[0], const Color(0xFF00E676)),
+                        const Icon(Icons.arrow_forward, size: 14, color: Colors.white38),
+                        _etapaLinha('Almoço', almocoInfo['saida'], const Color(0xFF40C4FF)),
+                        const Icon(Icons.arrow_forward, size: 14, color: Colors.white38),
+                        _etapaLinha('Retorno', almocoInfo['retorno'], const Color(0xFF40C4FF)),
+                        const Icon(Icons.arrow_forward, size: 14, color: Colors.white38),
+                        _etapaLinha('Saída', marcacoes[1], const Color(0xFFFF5252)),
+                      ],
+                    ),
+                  ),
+                ],
+
                 if (_mostrarTurnoExtra) ...[
                   const SizedBox(height: 12),
                   Row(
@@ -969,6 +1047,16 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     );
   }
 
+  Widget _etapaLinha(String label, String hora, Color cor) {
+    return Column(
+      children: [
+        Text(label, style: const TextStyle(fontSize: 10, color: Colors.white54)),
+        const SizedBox(height: 2),
+        Text(hora, style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: cor)),
+      ],
+    );
+  }
+
   Widget _colunaResumo(String titulo, String valor, Color cor) {
     return Column(
       children: [
@@ -1003,7 +1091,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       onTap: () => _abrirSeletorRapido(indice, titulo),
       borderRadius: BorderRadius.circular(18),
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 16),
+        padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
         decoration: BoxDecoration(
           color: const Color(0xFF1E1E1E),
           borderRadius: BorderRadius.circular(18),
