@@ -76,6 +76,14 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   String _funcaoColaborador = '';
   String _setorColaborador = '';
 
+  // Dados contratuais: Horário de Trabalho, Data de Contratação e Ciclos de Férias Gozados
+  String _horarioEntradaPadrao = '08:00';
+  String _horarioSaidaPadrao = '17:30';
+  String _intervaloInicioPadrao = '12:00';
+  String _intervaloFimPadrao = '13:30';
+  String _dataContratacaoStr = ''; // Formato YYYY-MM-DD
+  Set<String> _ciclosFeriasGozadas = {}; // Ex: {'1', '2'}
+
   // Configuração dos 2 alarmes diários
   bool _alarmeEntradaAtivo = false;
   String _horaAlarmeEntrada = '08:05';
@@ -91,10 +99,6 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   bool _mostrarTurnoExtra = false;
   bool _carregando = true;
 
-  // Janela fixa do Acordo Coletivo: 12:00 (720m) às 13:30 (810m) = 90m
-  static const int _inicioAlmocoMin = 12 * 60; // 12:00
-  static const int _fimAlmocoMin = 13 * 60 + 30; // 13:30
-
   @override
   void initState() {
     super.initState();
@@ -108,6 +112,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final faltasLista = prefs.getStringList('dias_falta_v1');
     final semAlmocoLista = prefs.getStringList('dias_sem_almoco_v1');
     final recessoIsentoLista = prefs.getStringList('dias_recesso_isento_v1');
+    final ciclosGozadosLista = prefs.getStringList('ciclos_ferias_gozadas_v1');
     final metaSalva = prefs.getInt('meta_diaria_minutos');
     final visaoAnualSalva = prefs.getBool('visao_anual_v1');
 
@@ -128,6 +133,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     if (faltasLista != null) _diasFalta = faltasLista.toSet();
     if (semAlmocoLista != null) _diasSemAlmoco = semAlmocoLista.toSet();
     if (recessoIsentoLista != null) _diasRecessoIsento = recessoIsentoLista.toSet();
+    if (ciclosGozadosLista != null) _ciclosFeriasGozadas = ciclosGozadosLista.toSet();
     if (metaSalva != null) _metaDiariaMinutos = metaSalva;
     if (visaoAnualSalva != null) _visaoAnual = visaoAnualSalva;
 
@@ -135,6 +141,12 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     _matriculaColaborador = prefs.getString('colab_matricula') ?? '';
     _funcaoColaborador = prefs.getString('colab_funcao') ?? '';
     _setorColaborador = prefs.getString('colab_setor') ?? '';
+
+    _horarioEntradaPadrao = prefs.getString('contrato_entrada') ?? '08:00';
+    _horarioSaidaPadrao = prefs.getString('contrato_saida') ?? '17:30';
+    _intervaloInicioPadrao = prefs.getString('contrato_int_inicio') ?? '12:00';
+    _intervaloFimPadrao = prefs.getString('contrato_int_fim') ?? '13:30';
+    _dataContratacaoStr = prefs.getString('contrato_data_admissao') ?? '';
 
     _alarmeEntradaAtivo = prefs.getBool('alarme_entrada_ativo') ?? false;
     _horaAlarmeEntrada = prefs.getString('alarme_entrada_hora') ?? '08:05';
@@ -154,6 +166,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     await prefs.setStringList('dias_falta_v1', _diasFalta.toList());
     await prefs.setStringList('dias_sem_almoco_v1', _diasSemAlmoco.toList());
     await prefs.setStringList('dias_recesso_isento_v1', _diasRecessoIsento.toList());
+    await prefs.setStringList('ciclos_ferias_gozadas_v1', _ciclosFeriasGozadas.toList());
     await prefs.setInt('meta_diaria_minutos', _metaDiariaMinutos);
     await prefs.setBool('visao_anual_v1', _visaoAnual);
 
@@ -161,6 +174,12 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     await prefs.setString('colab_matricula', _matriculaColaborador);
     await prefs.setString('colab_funcao', _funcaoColaborador);
     await prefs.setString('colab_setor', _setorColaborador);
+
+    await prefs.setString('contrato_entrada', _horarioEntradaPadrao);
+    await prefs.setString('contrato_saida', _horarioSaidaPadrao);
+    await prefs.setString('contrato_int_inicio', _intervaloInicioPadrao);
+    await prefs.setString('contrato_int_fim', _intervaloFimPadrao);
+    await prefs.setString('contrato_data_admissao', _dataContratacaoStr);
 
     await prefs.setBool('alarme_entrada_ativo', _alarmeEntradaAtivo);
     await prefs.setString('alarme_entrada_hora', _horaAlarmeEntrada);
@@ -173,6 +192,21 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final m = data.month.toString().padLeft(2, '0');
     final d = data.day.toString().padLeft(2, '0');
     return '$y-$m-$d';
+  }
+
+  DateTime? _parseChaveData(String chave) {
+    if (chave.isEmpty || !chave.contains('-')) return null;
+    final p = chave.split('-');
+    if (p.length != 3) return null;
+    final y = int.tryParse(p[0]);
+    final m = int.tryParse(p[1]);
+    final d = int.tryParse(p[2]);
+    if (y == null || m == null || d == null) return null;
+    return DateTime(y, m, d);
+  }
+
+  String _formatarDataBR(DateTime data) {
+    return '${data.day.toString().padLeft(2, '0')}/${data.month.toString().padLeft(2, '0')}/${data.year}';
   }
 
   bool _ehDataRecessoAnual(DateTime data) {
@@ -217,9 +251,18 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       } else {
         _registros[chave] = listaAtual;
         _diasFalta.remove(chave);
-        // Marca como alterado (precisa clicar em Salvar Lançamento do Dia)
         _diasSalvos.remove(chave);
       }
+    });
+    _salvarDados();
+  }
+
+  void _preencherComHorarioPadrao() {
+    final chave = _chaveData(_dataSelecionada);
+    setState(() {
+      _registros[chave] = [_horarioEntradaPadrao, _horarioSaidaPadrao, '', '', '', ''];
+      _diasFalta.remove(chave);
+      _diasSalvos.remove(chave);
     });
     _salvarDados();
   }
@@ -338,16 +381,24 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       return {'ativo': false, 'minutos': 0, 'saida': '', 'retorno': ''};
     }
 
+    final inicioAlmocoMin = _paraMinutos(_intervaloInicioPadrao) ?? (12 * 60);
+    final fimAlmocoMin = _paraMinutos(_intervaloFimPadrao) ?? (13 * 60 + 30);
+
     final ent = _paraMinutos(marcacoes[0]);
     final sai = _paraMinutos(marcacoes[1]);
 
     if (ent == null || sai == null) {
-      return {'ativo': false, 'minutos': 0, 'saida': '12:00', 'retorno': '13:30'};
+      return {
+        'ativo': false,
+        'minutos': 0,
+        'saida': _intervaloInicioPadrao,
+        'retorno': _intervaloFimPadrao,
+      };
     }
 
     final int saiAjustada = sai < ent ? sai + 24 * 60 : sai;
-    final int inicioSobreposicao = ent > _inicioAlmocoMin ? ent : _inicioAlmocoMin;
-    final int fimSobreposicao = saiAjustada < _fimAlmocoMin ? saiAjustada : _fimAlmocoMin;
+    final int inicioSobreposicao = ent > inicioAlmocoMin ? ent : inicioAlmocoMin;
+    final int fimSobreposicao = saiAjustada < fimAlmocoMin ? saiAjustada : fimAlmocoMin;
     final int desconto = fimSobreposicao - inicioSobreposicao;
 
     if (desconto <= 0) {
@@ -398,6 +449,654 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     if (marcacoes[2].isNotEmpty) resultado.add(marcacoes[2]);
     if (marcacoes[3].isNotEmpty) resultado.add(marcacoes[3]);
     return resultado;
+  }
+
+  // --- CÁLCULO DE FÉRIAS CONFORME LEGISLAÇÃO VIGENTE (CLT ARTS. 129, 130, 134, 137 E 146) ---
+  DateTime _adicionarMeses(DateTime base, int meses) {
+    final totalMeses = (base.year * 12 + (base.month - 1)) + meses;
+    final novoAno = totalMeses ~/ 12;
+    final novoMes = (totalMeses % 12) + 1;
+    final ultimoDiaDoMes = DateTime(novoAno, novoMes + 1, 0).day;
+    final novoDia = base.day > ultimoDiaDoMes ? ultimoDiaDoMes : base.day;
+    return DateTime(novoAno, novoMes, novoDia);
+  }
+
+  int _diasDireitoPorFaltasCLT(int faltasNoPeriodo) {
+    if (faltasNoPeriodo <= 5) return 30;
+    if (faltasNoPeriodo <= 14) return 24;
+    if (faltasNoPeriodo <= 23) return 18;
+    if (faltasNoPeriodo <= 32) return 12;
+    return 0;
+  }
+
+  int _contarFaltasNoIntervalo(DateTime inicio, DateTime fim) {
+    int count = 0;
+    for (final chave in _diasFalta) {
+      final d = _parseChaveData(chave);
+      if (d != null && !d.isBefore(inicio) && !d.isAfter(fim)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  Map<String, dynamic>? _calcularStatusFeriasCLT() {
+    final contratacao = _parseChaveData(_dataContratacaoStr);
+    if (contratacao == null) return null;
+
+    final agora = DateTime.now();
+    final hoje = DateTime(agora.year, agora.month, agora.day);
+
+    if (hoje.isBefore(contratacao)) {
+      return {
+        'futuro': true,
+        'diasParaInicio': contratacao.difference(hoje).inDays,
+        'contratacaoFmt': _formatarDataBR(contratacao),
+      };
+    }
+
+    // Tempo total de empresa (anos, meses, dias)
+    int totalMesesEmpresa = 0;
+    while (!_adicionarMeses(contratacao, totalMesesEmpresa + 1).isAfter(hoje)) {
+      totalMesesEmpresa++;
+    }
+    final dataUltimoMesEmpresa = _adicionarMeses(contratacao, totalMesesEmpresa);
+    final diasEmpresaResto = hoje.difference(dataUltimoMesEmpresa).inDays;
+    final anosEmpresa = totalMesesEmpresa ~/ 12;
+    final mesesEmpresaResto = totalMesesEmpresa % 12;
+
+    final int ciclosCompletos = anosEmpresa;
+
+    // Lista de ciclos aquisitivos já concluídos (1, 2, ...)
+    final List> ciclosConcluidos = [];
+    for (int c = 1; c <= ciclosCompletos; c++) {
+      final inicioAq = _adicionarMeses(contratacao, (c - 1) * 12);
+      final fimAq = _adicionarMeses(contratacao, c * 12).subtract(const Duration(days: 1));
+      final limiteConcessivo =
+          _adicionarMeses(contratacao, (c + 1) * 12).subtract(const Duration(days: 1));
+      final faltasCiclo = _contarFaltasNoIntervalo(inicioAq, fimAq);
+      final diasDireitoCiclo = _diasDireitoPorFaltasCLT(faltasCiclo);
+      final diasParaDobrar = limiteConcessivo.difference(hoje).inDays;
+      final gozada = _ciclosFeriasGozadas.contains(c.toString());
+
+      ciclosConcluidos.add({
+        'numero': c,
+        'inicioAq': _formatarDataBR(inicioAq),
+        'fimAq': _formatarDataBR(fimAq),
+        'limiteConcessivo': _formatarDataBR(limiteConcessivo),
+        'diasDireito': diasDireitoCiclo,
+        'faltas': faltasCiclo,
+        'diasParaDobrar': diasParaDobrar,
+        'vencida': !gozada && diasParaDobrar < 0,
+        'gozada': gozada,
+      });
+    }
+
+    // Período aquisitivo em andamento
+    final inicioAqAtual = _adicionarMeses(contratacao, ciclosCompletos * 12);
+    final fimAqAtual =
+        _adicionarMeses(contratacao, (ciclosCompletos + 1) * 12).subtract(const Duration(days: 1));
+    final totalDiasAqAtual = fimAqAtual.difference(inicioAqAtual).inDays + 1;
+    final diasDecorridosAqAtual = hoje.difference(inicioAqAtual).inDays + 1;
+    final diasRestantesAqAtual =
+        (fimAqAtual.difference(hoje).inDays + 1).clamp(0, totalDiasAqAtual);
+    final progressoAqAtual = (diasDecorridosAqAtual / totalDiasAqAtual).clamp(0.0, 1.0);
+
+    // Avos conquistados no ciclo atual (Art. 146 CLT: >= 15 dias = 1/12 avo)
+    int mesesInteirosAq = 0;
+    while (!_adicionarMeses(inicioAqAtual, mesesInteirosAq + 1).isAfter(hoje)) {
+      mesesInteirosAq++;
+    }
+    final inicioFracao = _adicionarMeses(inicioAqAtual, mesesInteirosAq);
+    final diasFracao = hoje.difference(inicioFracao).inDays + 1;
+    final int avosAtual = (mesesInteirosAq + (diasFracao >= 15 ? 1 : 0)).clamp(0, 12);
+
+    final faltasAqAtual = _contarFaltasNoIntervalo(inicioAqAtual, fimAqAtual);
+    final diasDireitoCheioAtual = _diasDireitoPorFaltasCLT(faltasAqAtual);
+    final double diasProporcionaisAtual = (diasDireitoCheioAtual * avosAtual) / 12.0;
+
+    return {
+      'futuro': false,
+      'contratacaoFmt': _formatarDataBR(contratacao),
+      'anosEmpresa': anosEmpresa,
+      'mesesEmpresa': mesesEmpresaResto,
+      'diasEmpresa': diasEmpresaResto,
+      'ciclosConcluidos': ciclosConcluidos,
+      'numeroCicloAtual': ciclosCompletos + 1,
+      'inicioAqAtual': _formatarDataBR(inicioAqAtual),
+      'fimAqAtual': _formatarDataBR(fimAqAtual),
+      'diasRestantesAqAtual': diasRestantesAqAtual,
+      'progressoAqAtual': progressoAqAtual,
+      'avosAtual': avosAtual,
+      'faltasAqAtual': faltasAqAtual,
+      'diasDireitoCheioAtual': diasDireitoCheioAtual,
+      'diasProporcionaisAtual': diasProporcionaisAtual,
+    };
+  }
+
+  String _formatarDiasFerias(double dias) {
+    if (dias == dias.roundToDouble()) {
+      return '${dias.toInt()} dias';
+    }
+    return '${dias.toStringAsFixed(1).replaceAll('.', ',')} dias';
+  }
+
+  // --- PAINEL DE HORÁRIO DE TRABALHO, DATA DE CONTRATAÇÃO E FÉRIAS CLT ---
+  void _abrirPainelContratoEFerias() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF16181D),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (context) {
+        return StatefulBuilder(
+          builder: (context, setModalState) {
+            Future<void> selecionarHorarioContrato(String tipo) async {
+              String atual = _horarioEntradaPadrao;
+              if (tipo == 'saida') atual = _horarioSaidaPadrao;
+              if (tipo == 'int_ini') atual = _intervaloInicioPadrao;
+              if (tipo == 'int_fim') atual = _intervaloFimPadrao;
+
+              final mins = _paraMinutos(atual) ?? 480;
+              final picked = await showTimePicker(
+                context: context,
+                initialTime: TimeOfDay(hour: mins ~/ 60, minute: mins % 60),
+              );
+              if (picked != null) {
+                final fmt =
+                    '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+                setModalState(() {
+                  if (tipo == 'entrada') _horarioEntradaPadrao = fmt;
+                  if (tipo == 'saida') _horarioSaidaPadrao = fmt;
+                  if (tipo == 'int_ini') _intervaloInicioPadrao = fmt;
+                  if (tipo == 'int_fim') _intervaloFimPadrao = fmt;
+                });
+                setState(() {});
+                await _salvarDados();
+              }
+            }
+
+            Future<void> selecionarDataContratacao() async {
+              final inicial = _parseChaveData(_dataContratacaoStr) ?? DateTime.now();
+              final picked = await showDatePicker(
+                context: context,
+                initialDate: inicial,
+                firstDate: DateTime(1980),
+                lastDate: DateTime(2035),
+              );
+              if (picked != null) {
+                setModalState(() {
+                  _dataContratacaoStr = _chaveData(picked);
+                });
+                setState(() {});
+                await _salvarDados();
+              }
+            }
+
+            final cargaContratualMin =
+                _calcularMinutosLiquidos('preview', [_horarioEntradaPadrao, _horarioSaidaPadrao, '', '', '', '']);
+            final statusFerias = _calcularStatusFeriasCLT();
+
+            return DraggableScrollableSheet(
+              initialChildSize: 0.88,
+              minChildSize: 0.55,
+              maxChildSize: 0.95,
+              expand: false,
+              builder: (context, scrollController) {
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
+                  child: ListView(
+                    controller: scrollController,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 40,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: Colors.white24,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      const Row(
+                        children: [
+                          Icon(Icons.beach_access_rounded, color: Color(0xFF00E676), size: 24),
+                          SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Horário, Contratação & Férias (CLT)',
+                              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+
+                      // SEÇÃO 1: HORÁRIO DE TRABALHO CONTRATUAL
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF20242C),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: Colors.white12),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const Text(
+                                  'HORÁRIO DE TRABALHO CONTRATUAL',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    letterSpacing: 1.0,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF40C4FF),
+                                  ),
+                                ),
+                                Text(
+                                  'Carga: ${_deMinutosParaTexto(cargaContratualMin)}',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF00E676),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: _botaoHorarioMini(
+                                    'Entrada',
+                                    _horarioEntradaPadrao,
+                                    () => selecionarHorarioContrato('entrada'),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: _botaoHorarioMini(
+                                    'Início Almoço',
+                                    _intervaloInicioPadrao,
+                                    () => selecionarHorarioContrato('int_ini'),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: _botaoHorarioMini(
+                                    'Fim Almoço',
+                                    _intervaloFimPadrao,
+                                    () => selecionarHorarioContrato('int_fim'),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: _botaoHorarioMini(
+                                    'Saída',
+                                    _horarioSaidaPadrao,
+                                    () => selecionarHorarioContrato('saida'),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // SEÇÃO 2: DATA DE CONTRATAÇÃO
+                      Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF20242C),
+                          borderRadius: BorderRadius.circular(16),
+                          border: Border.all(color: Colors.white12),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'DATA DE CONTRATAÇÃO (ADMISSÃO)',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      letterSpacing: 1.0,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.amberAccent,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    statusFerias == null
+                                        ? 'Toque ao lado para informar a data'
+                                        : '${statusFerias['contratacaoFmt']}',
+                                    style: const TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w900,
+                                    ),
+                                  ),
+                                  if (statusFerias != null && statusFerias['futuro'] == false)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 2),
+                                      child: Text(
+                                        'Tempo de casa: ${statusFerias['anosEmpresa']}a, ${statusFerias['mesesEmpresa']}m e ${statusFerias['diasEmpresa']}d',
+                                        style: const TextStyle(
+                                            fontSize: 12, color: Colors.white60),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xFF40C4FF),
+                                foregroundColor: Colors.black,
+                              ),
+                              icon: const Icon(Icons.calendar_today, size: 16),
+                              label: Text(
+                                statusFerias == null ? 'Definir' : 'Alterar',
+                                style: const TextStyle(fontWeight: FontWeight.bold),
+                              ),
+                              onPressed: selecionarDataContratacao,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+
+                      // SEÇÃO 3: CONTAGEM DE FÉRIAS CONFORME LEGISLAÇÃO VIGENTE (CLT)
+                      if (statusFerias == null)
+                        Container(
+                          padding: const EdgeInsets.all(16),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1B2320),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(color: const Color(0xFF00E676).withOpacity(0.4)),
+                          ),
+                          child: const Text(
+                            '📅 Informe sua Data de Contratação acima para calcular automaticamente seu período aquisitivo, avos conquistados, dias proporcionais e prazo limite concessivo conforme a CLT.',
+                            style: TextStyle(fontSize: 13, color: Colors.white70, height: 1.35),
+                          ),
+                        )
+                      else if (statusFerias['futuro'] == true)
+                        Container(
+                          padding: const EdgeInsets.all(16),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF20242C),
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                          child: Text(
+                            '⏳ Contrato inicia em ${statusFerias['contratacaoFmt']} (faltam ${statusFerias['diasParaInicio']} dias). A contagem do 1º período aquisitivo começa na admissão.',
+                            style: const TextStyle(fontSize: 13, color: Colors.amberAccent),
+                          ),
+                        )
+                      else ...[
+                        // Card do Período Aquisitivo em Andamento
+                        Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            gradient: const LinearGradient(
+                              colors: [Color(0xFF182C25), Color(0xFF151E24)],
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                            ),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(color: const Color(0xFF00E676).withOpacity(0.5)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text(
+                                    '${statusFerias['numeroCicloAtual']}º PERÍODO AQUISITIVO (EM CURSO)',
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      letterSpacing: 0.9,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF00E676),
+                                    ),
+                                  ),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF00E676).withOpacity(0.2),
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    child: Text(
+                                      '${statusFerias['avosAtual']}/12 avos',
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w900,
+                                        color: Color(0xFF00E676),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                '${statusFerias['inicioAqAtual']} até ${statusFerias['fimAqAtual']}',
+                                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+                              ),
+                              const SizedBox(height: 8),
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(6),
+                                child: LinearProgressIndicator(
+                                  value: statusFerias['progressoAqAtual'] as double,
+                                  minHeight: 8,
+                                  backgroundColor: Colors.white12,
+                                  valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF00E676)),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text(
+                                    'Faltam ${statusFerias['diasRestantesAqAtual']} dias p/ completar 12 meses',
+                                    style: const TextStyle(fontSize: 12, color: Colors.white70),
+                                  ),
+                                  Text(
+                                    'Proporcional: ${_formatarDiasFerias(statusFerias['diasProporcionaisAtual'] as double)}',
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF40C4FF),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const Divider(height: 16, color: Colors.white12),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text(
+                                    'Direito integral do ciclo (Art. 130 CLT): ${statusFerias['diasDireitoCheioAtual']} dias',
+                                    style: const TextStyle(fontSize: 12, color: Colors.white70),
+                                  ),
+                                  Text(
+                                    'Faltas: ${statusFerias['faltasAqAtual']}',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold,
+                                      color: (statusFerias['faltasAqAtual'] as int) > 5
+                                          ? Colors.redAccent
+                                          : Colors.white54,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+
+                        // Lista de Períodos Aquisitivos já Concluídos (Disponíveis / Gozados / Concessivo)
+                        if ((statusFerias['ciclosConcluidos'] as List).isNotEmpty) ...[
+                          const SizedBox(height: 12),
+                          const Text(
+                            'PERÍODOS AQUISITIVOS CONCLUÍDOS (PERÍODO CONCESSIVO)',
+                            style: TextStyle(
+                              fontSize: 11,
+                              letterSpacing: 0.9,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white60,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          ...(statusFerias['ciclosConcluidos'] as List).reversed.map((ciclo) {
+                            final numStr = ciclo['numero'].toString();
+                            final gozada = ciclo['gozada'] as bool;
+                            final vencida = ciclo['vencida'] as bool;
+                            final diasParaDobrar = ciclo['diasParaDobrar'] as int;
+
+                            return Container(
+                              margin: const EdgeInsets.only(bottom: 8),
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF20242C),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: gozada
+                                      ? Colors.white12
+                                      : (vencida ? Colors.redAccent : Colors.amberAccent),
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '${ciclo['numero']}º Ciclo (${ciclo['inicioAq']} a ${ciclo['fimAq']})',
+                                          style: const TextStyle(
+                                              fontWeight: FontWeight.bold, fontSize: 13),
+                                        ),
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          gozada
+                                              ? '✅ Férias já usufruídas (${ciclo['diasDireito']} dias)'
+                                              : (vencida
+                                                  ? '🚨 Prazo concessivo vencido (${ciclo['limiteConcessivo']}) • Sujeito a dobra (Art. 137 CLT)'
+                                                  : '🏖️ Disponível: ${ciclo['diasDireito']} dias • Tirar até ${ciclo['limiteConcessivo']} ($diasParaDobrar d)'),
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: gozada
+                                                ? const Color(0xFF00E676)
+                                                : (vencida
+                                                    ? Colors.redAccent
+                                                    : Colors.amberAccent),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  TextButton(
+                                    onPressed: () async {
+                                      setModalState(() {
+                                        if (gozada) {
+                                          _ciclosFeriasGozadas.remove(numStr);
+                                        } else {
+                                          _ciclosFeriasGozadas.add(numStr);
+                                        }
+                                      });
+                                      setState(() {});
+                                      await _salvarDados();
+                                    },
+                                    child: Text(
+                                      gozada ? 'Reabrir' : 'Marcar\nGozada',
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(fontSize: 11.5),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          }),
+                        ],
+
+                        const SizedBox(height: 10),
+                        // Resumo Legal CLT
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1C1F26),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: Colors.white10),
+                          ),
+                          child: const Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '⚖️ Regras Vigentes (CLT)',
+                                style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 12.5,
+                                    color: Color(0xFF40C4FF)),
+                              ),
+                              SizedBox(height: 4),
+                              Text(
+                                '• Aquisição (Art. 129/146): 1/12 avo por mês trabalhado (fração ≥ 15 dias = mês integral).\n'
+                                '• Faltas Injustificadas (Art. 130): até 5 faltas = 30d; 6 a 14 = 24d; 15 a 23 = 18d; 24 a 32 = 12d.\n'
+                                '• Concessão (Art. 134): Empregador tem até 12 meses após o período aquisitivo para conceder.\n'
+                                '• Fracionamento (Art. 134 §1º): Até 3 períodos (1º ≥ 14 dias; demais ≥ 5 dias cada).\n'
+                                '• Abono Pecuniário (Art. 143): Conversão de até 1/3 (10 dias) em dinheiro.',
+                                style: TextStyle(fontSize: 11, color: Colors.white60, height: 1.35),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _botaoHorarioMini(String label, String hora, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+        decoration: BoxDecoration(
+          color: const Color(0xFF2A303B),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: Colors.white12),
+        ),
+        child: Column(
+          children: [
+            Text(
+              label,
+              style: const TextStyle(fontSize: 9.5, color: Colors.white60),
+              overflow: TextOverflow.ellipsis,
+            ),
+            const SizedBox(height: 3),
+            Text(
+              hora,
+              style: const TextStyle(
+                  fontSize: 14, fontWeight: FontWeight.w900, color: Colors.white),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Map<String, int> _calcularResumoPeriodo({required bool anual}) {
@@ -816,6 +1515,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final positivos = resumo['positivos']!;
     final negativos = resumo['negativos']!;
     final liquido = resumo['liquido']!;
+    final statusFerias = _calcularStatusFeriasCLT();
 
     final anoStr = _dataSelecionada.year.toString();
     final mesStr = _dataSelecionada.month.toString().padLeft(2, '0');
@@ -837,6 +1537,16 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final emitidoEm =
         '${agora.day.toString().padLeft(2, '0')}/${agora.month.toString().padLeft(2, '0')}/${agora.year} às ${agora.hour.toString().padLeft(2, '0')}:${agora.minute.toString().padLeft(2, '0')}';
 
+    String textoFeriasPdf = 'Data de contratação não informada';
+    if (statusFerias != null) {
+      if (statusFerias['futuro'] == true) {
+        textoFeriasPdf = 'Admissão em ${statusFerias['contratacaoFmt']}';
+      } else {
+        textoFeriasPdf =
+            'Admissão: ${statusFerias['contratacaoFmt']} | Ciclo ${statusFerias['numeroCicloAtual']} (${statusFerias['avosAtual']}/12 avos • ${_formatarDiasFerias(statusFerias['diasProporcionaisAtual'] as double)} proporcionais)';
+      }
+    }
+
     final doc = pw.Document();
 
     doc.addPage(
@@ -845,13 +1555,12 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
         margin: const pw.EdgeInsets.all(28),
         build: (pw.Context context) {
           return [
-            // Cabeçalho
             pw.Row(
               mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
               children: [
                 pw.Text(
                   'RELATÓRIO DE ACOMPANHAMENTO DE PONTO',
-                  style: pw.TextStyle(fontSize: 15, fontWeight: pw.FontWeight.bold),
+                  style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold),
                 ),
                 pw.Text(
                   'Período: $tituloPeriodo',
@@ -889,9 +1598,9 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                 ],
               ),
             ),
-            pw.SizedBox(height: 12),
+            pw.SizedBox(height: 10),
 
-            // Bloco Dados do Colaborador
+            // Bloco Dados do Colaborador e Contrato
             pw.Container(
               width: double.infinity,
               padding: const pw.EdgeInsets.all(10),
@@ -920,7 +1629,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                       ),
                     ],
                   ),
-                  pw.SizedBox(height: 5),
+                  pw.SizedBox(height: 4),
                   pw.Row(
                     children: [
                       pw.Expanded(
@@ -939,15 +1648,20 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                       ),
                     ],
                   ),
-                  pw.SizedBox(height: 5),
+                  pw.SizedBox(height: 4),
                   pw.Text(
-                    'Jornada Padrão: ${_deMinutosParaTexto(_metaDiariaMinutos)}  |  Intervalo Acordo Coletivo: 12:00 às 13:30 (Automático)',
-                    style: const pw.TextStyle(fontSize: 9, color: PdfColors.grey700),
+                    'Horário Contratual: $_horarioEntradaPadrao às $_horarioSaidaPadrao (Intervalo: $_intervaloInicioPadrao às $_intervaloFimPadrao) | Meta: ${_deMinutosParaTexto(_metaDiariaMinutos)}',
+                    style: const pw.TextStyle(fontSize: 9, color: PdfColors.grey800),
+                  ),
+                  pw.SizedBox(height: 3),
+                  pw.Text(
+                    'Férias (CLT): $textoFeriasPdf',
+                    style: const pw.TextStyle(fontSize: 9, color: PdfColors.grey800),
                   ),
                 ],
               ),
             ),
-            pw.SizedBox(height: 12),
+            pw.SizedBox(height: 10),
 
             // Quadro Resumo de Positivos, Negativos e Soma para Compensar
             pw.Container(
@@ -1007,7 +1721,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                 ],
               ),
             ),
-            pw.SizedBox(height: 12),
+            pw.SizedBox(height: 10),
 
             // Tabela de Lançamentos
             pw.TableHelper.fromTextArray(
@@ -1081,7 +1795,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                 ];
               }).toList(),
             ),
-            pw.SizedBox(height: 14),
+            pw.SizedBox(height: 12),
             pw.Text(
               'Emitido em $emitidoEm • Documento gerado para acessibilidade e organização pessoal, sem validade jurídica.',
               style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey600),
@@ -1227,7 +1941,17 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                               '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}');
                         },
                       ),
-                      ...['07:30', '08:00', '08:30', '17:00', '17:30', '18:00', '18:18'].map(
+                      ...{
+                        _horarioEntradaPadrao,
+                        _horarioSaidaPadrao,
+                        '07:30',
+                        '08:00',
+                        '08:30',
+                        '17:00',
+                        '17:30',
+                        '18:00',
+                        '18:18',
+                      }.map(
                         (hora) => ActionChip(
                           label: Text(hora, style: const TextStyle(fontWeight: FontWeight.bold)),
                           backgroundColor: const Color(0xFF2C2C2C),
@@ -1653,6 +2377,8 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final negativos = resumo['negativos']!;
     final liquido = resumo['liquido']!;
 
+    final statusFerias = _calcularStatusFeriasCLT();
+
     final temPendencia = !diaMarcadoFalta &&
         !recessoAtivoHoje &&
         ((marcacoes[0].isNotEmpty && marcacoes[1].isEmpty) ||
@@ -1675,35 +2401,55 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
-        titleSpacing: 12,
-        title: const Text('Ponto Fácil TDAH',
-            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
+        titleSpacing: 10,
+        title: const Text(
+          'Ponto TDAH',
+          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          overflow: TextOverflow.ellipsis,
+        ),
         actions: [
           IconButton(
+            tooltip: 'Horário de Trabalho, Contratação e Férias (CLT)',
+            constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+            padding: EdgeInsets.zero,
+            icon: const Icon(Icons.beach_access_rounded, color: Color(0xFF00E676), size: 22),
+            onPressed: _abrirPainelContratoEFerias,
+          ),
+          IconButton(
             tooltip: 'Alarmes de Lembrete',
+            constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+            padding: EdgeInsets.zero,
             icon: Icon(
               temAlarmeAtivo ? Icons.alarm_on_rounded : Icons.alarm_add_rounded,
               color: temAlarmeAtivo ? const Color(0xFF00E676) : Colors.white70,
+              size: 22,
             ),
             onPressed: _abrirConfiguracaoAlarmes,
           ),
           IconButton(
             tooltip: 'Dados (Nome, Matrícula, Função, Setor)',
-            icon: const Icon(Icons.badge_outlined, color: Color(0xFF40C4FF)),
+            constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+            padding: EdgeInsets.zero,
+            icon: const Icon(Icons.badge_outlined, color: Color(0xFF40C4FF), size: 22),
             onPressed: () => _abrirDadosColaborador(),
           ),
           IconButton(
             tooltip: 'Gerar Relatório PDF',
-            icon: const Icon(Icons.picture_as_pdf_rounded, color: Colors.redAccent),
+            constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+            padding: EdgeInsets.zero,
+            icon: const Icon(Icons.picture_as_pdf_rounded, color: Colors.redAccent, size: 22),
             onPressed: _iniciarFluxoPdf,
           ),
           TextButton(
             onPressed: _alternarMetaDiaria,
-            style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6)),
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              minimumSize: const Size(44, 36),
+            ),
             child: Text(
               _deMinutosParaTexto(_metaDiariaMinutos),
               style: const TextStyle(
-                  color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 12),
+                  color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 11.5),
             ),
           ),
         ],
@@ -1712,29 +2458,65 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
         children: [
           // BANNER EM DESTAQUE: INFORMATIVO SEM VALOR JURÍDICO / ACESSIBILIDADE
           Container(
-            margin: const EdgeInsets.fromLTRB(14, 0, 14, 6),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            margin: const EdgeInsets.fromLTRB(14, 0, 14, 5),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: BoxDecoration(
               color: const Color(0xFF2B2110),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: Colors.amberAccent.withOpacity(0.75), width: 1.2),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.amberAccent.withOpacity(0.75), width: 1.1),
             ),
             child: const Row(
               children: [
-                Icon(Icons.accessibility_new_rounded, color: Colors.amberAccent, size: 22),
+                Icon(Icons.accessibility_new_rounded, color: Colors.amberAccent, size: 20),
                 SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     'INFORMATIVO: Esta marcação não tem valor jurídico e serve apenas para fim de acessibilidade.',
                     style: TextStyle(
-                      fontSize: 11.5,
+                      fontSize: 11,
                       fontWeight: FontWeight.bold,
                       color: Colors.amberAccent,
-                      height: 1.25,
+                      height: 1.2,
                     ),
                   ),
                 ),
               ],
+            ),
+          ),
+
+          // FAIXA RÁPIDA DE FÉRIAS & CONTRATO (1 TOQUE)
+          InkWell(
+            onTap: _abrirPainelContratoEFerias,
+            child: Container(
+              margin: const EdgeInsets.fromLTRB(14, 0, 14, 5),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: const Color(0xFF172420),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFF00E676).withOpacity(0.35)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.beach_access_rounded, color: Color(0xFF00E676), size: 17),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      statusFerias == null
+                          ? 'Configurar Horário de Trabalho e Data de Contratação (Férias CLT)'
+                          : (statusFerias['futuro'] == true
+                              ? 'Admissão em ${statusFerias['contratacaoFmt']} • Toque p/ ver Férias CLT'
+                              : 'Férias CLT: ${statusFerias['avosAtual']}/12 avos (${_formatarDiasFerias(statusFerias['diasProporcionaisAtual'] as double)}) • Faltam ${statusFerias['diasRestantesAqAtual']}d'),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  const Icon(Icons.chevron_right, size: 16, color: Color(0xFF00E676)),
+                ],
+              ),
             ),
           ),
 
@@ -1750,7 +2532,9 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 IconButton(
-                  icon: const Icon(Icons.chevron_left, size: 28),
+                  icon: const Icon(Icons.chevron_left, size: 26),
+                  constraints: const BoxConstraints(minHeight: 36, minWidth: 36),
+                  padding: EdgeInsets.zero,
                   onPressed: () => _mudarDia(-1),
                 ),
                 GestureDetector(
@@ -1770,11 +2554,13 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                   },
                   child: Text(
                     _formatarDataTopo(_dataSelecionada),
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                    style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.bold),
                   ),
                 ),
                 IconButton(
-                  icon: const Icon(Icons.chevron_right, size: 28),
+                  icon: const Icon(Icons.chevron_right, size: 26),
+                  constraints: const BoxConstraints(minHeight: 36, minWidth: 36),
+                  padding: EdgeInsets.zero,
                   onPressed: () => _mudarDia(1),
                 ),
               ],
@@ -1783,8 +2569,8 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
 
           // Card Principal do Dia
           Container(
-            margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            padding: const EdgeInsets.all(12),
+            margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+            padding: const EdgeInsets.all(11),
             decoration: BoxDecoration(
               gradient: const LinearGradient(
                 colors: [Color(0xFF1F2937), Color(0xFF111827)],
@@ -1815,7 +2601,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                               ? 'DIA MARCADO A COMPENSAR'
                               : 'TOTAL TRABALHADO NO DIA'),
                       style: TextStyle(
-                        fontSize: 11,
+                        fontSize: 10.5,
                         letterSpacing: 1.0,
                         color: recessoAtivoHoje
                             ? Colors.amberAccent
@@ -1826,7 +2612,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                     if (diaEstaSalvo) ...[
                       const SizedBox(width: 6),
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1.5),
                         decoration: BoxDecoration(
                           color: const Color(0xFF00E676).withOpacity(0.2),
                           borderRadius: BorderRadius.circular(8),
@@ -1834,7 +2620,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                         child: Text(
                           'SALVO $horaSalvamento',
                           style: const TextStyle(
-                            fontSize: 10,
+                            fontSize: 9.5,
                             fontWeight: FontWeight.w900,
                             color: Color(0xFF00E676),
                           ),
@@ -1843,26 +2629,26 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                     ],
                   ],
                 ),
-                const SizedBox(height: 2),
+                const SizedBox(height: 1),
                 Text(
                   (recessoAtivoHoje || diaMarcadoFalta)
                       ? '00h 00m'
                       : _deMinutosParaTexto(trabalhadoMin),
                   style: TextStyle(
-                    fontSize: 36,
+                    fontSize: 34,
                     fontWeight: FontWeight.w900,
                     color: (recessoAtivoHoje || diaMarcadoFalta) ? Colors.white38 : Colors.white,
                   ),
                 ),
                 if (temPendencia)
                   const Padding(
-                    padding: EdgeInsets.only(top: 2),
+                    padding: EdgeInsets.only(top: 1),
                     child: Text(
                       '⚠️ Preencha a Saída para fechar o cálculo',
-                      style: TextStyle(color: Colors.amberAccent, fontSize: 11.5),
+                      style: TextStyle(color: Colors.amberAccent, fontSize: 11),
                     ),
                   ),
-                const Divider(height: 16, color: Colors.white12),
+                const Divider(height: 14, color: Colors.white12),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceAround,
                   children: [
@@ -1882,7 +2668,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                           children: [
                             const Text(
                               'Acordo Coletivo (Toque)',
-                              style: TextStyle(fontSize: 10.5, color: Colors.white54),
+                              style: TextStyle(fontSize: 10, color: Colors.white54),
                             ),
                             const SizedBox(height: 2),
                             Text(
@@ -1890,9 +2676,9 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                                   ? 'Sem Almoço Hoje'
                                   : (almocoAtivo
                                       ? '${almocoInfo['saida']} às ${almocoInfo['retorno']} (-${_deMinutosParaTexto(minutosAlmoco)})'
-                                      : '12:00 às 13:30 (Auto)'),
+                                      : '$_intervaloInicioPadrao às $_intervaloFimPadrao (Auto)'),
                               style: TextStyle(
-                                fontSize: 12.5,
+                                fontSize: 12,
                                 fontWeight: FontWeight.bold,
                                 color: almocoDesativadoHoje
                                     ? Colors.white54
@@ -1923,6 +2709,25 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                         child: _cardMarcacao(1, 'Saída', marcacoes[1], false, diaEstaSalvo)),
                   ],
                 ),
+
+                // Botão de 1 toque para preencher com o Horário de Trabalho Contratual
+                if (diaVazio && !diaEstaSalvo && !diaMarcadoFalta) ...[
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: const Color(0xFF40C4FF),
+                      side: BorderSide(color: const Color(0xFF40C4FF).withOpacity(0.5)),
+                      padding: const EdgeInsets.symmetric(vertical: 9),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    icon: const Icon(Icons.bolt_rounded, size: 18),
+                    label: Text(
+                      'Lançar Meu Horário ($_horarioEntradaPadrao - $_horarioSaidaPadrao)',
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                    ),
+                    onPressed: _preencherComHorarioPadrao,
+                  ),
+                ],
 
                 if (almocoAtivo && !diaMarcadoFalta && !recessoAtivoHoje) ...[
                   const SizedBox(height: 8),
@@ -1965,7 +2770,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
 
                 // BOTÃO SALVAR LANÇAMENTO DO DIA / EDITAR LANÇAMENTO
                 if (podeSalvarHoje) ...[
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
                   if (!diaEstaSalvo)
                     SizedBox(
                       width: double.infinity,
@@ -1973,15 +2778,15 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                         style: ElevatedButton.styleFrom(
                           backgroundColor: const Color(0xFF00E676),
                           foregroundColor: Colors.black,
-                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          padding: const EdgeInsets.symmetric(vertical: 11),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(14),
                           ),
                         ),
-                        icon: const Icon(Icons.check_circle_rounded, size: 22),
+                        icon: const Icon(Icons.check_circle_rounded, size: 20),
                         label: const Text(
                           'SALVAR LANÇAMENTO DO DIA',
-                          style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14),
+                          style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13.5),
                         ),
                         onPressed: _confirmarSalvarLancamentoDoDia,
                       ),
@@ -2001,7 +2806,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                         icon: const Icon(Icons.edit_rounded, size: 18),
                         label: Text(
                           'Salvo às $horaSalvamento • EDITAR LANÇAMENTO',
-                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
                         ),
                         onPressed: _habilitarEdicaoDoDia,
                       ),
@@ -2017,7 +2822,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                         TextButton.icon(
                           onPressed: () => setState(() => _mostrarTurnoExtra = true),
                           icon: const Icon(Icons.add_circle_outline, size: 16),
-                          label: const Text('Turno Extra', style: TextStyle(fontSize: 12.5)),
+                          label: const Text('Turno Extra', style: TextStyle(fontSize: 12)),
                         )
                       else
                         const SizedBox.shrink(),
@@ -2033,7 +2838,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                             recessoIsentoHoje
                                 ? 'Reativar Recesso (-${_deMinutosParaTexto(_metaDiariaMinutos)})'
                                 : 'Isentar Recesso',
-                            style: const TextStyle(color: Colors.amberAccent, fontSize: 12.5),
+                            style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
                           ),
                         )
                       else if (diaVazio)
@@ -2048,7 +2853,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                             diaMarcadoFalta
                                 ? 'Desmarcar Falta'
                                 : 'Falta (-${_deMinutosParaTexto(_metaDiariaMinutos)})',
-                            style: const TextStyle(color: Colors.redAccent, fontSize: 12.5),
+                            style: const TextStyle(color: Colors.redAccent, fontSize: 12),
                           ),
                         ),
                     ],
@@ -2059,7 +2864,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
 
           // Rodapé Completo: Positivos (+), Negativos (-) e Soma para Compensar
           Container(
-            padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+            padding: const EdgeInsets.fromLTRB(14, 7, 14, 9),
             decoration: const BoxDecoration(
               color: Color(0xFF1A1A1A),
               border: Border(top: BorderSide(color: Colors.white12)),
@@ -2074,7 +2879,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                       onTap: _alternarVisaoPeriodo,
                       borderRadius: BorderRadius.circular(8),
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
                         decoration: BoxDecoration(
                           color: const Color(0xFF262626),
                           borderRadius: BorderRadius.circular(8),
@@ -2083,12 +2888,12 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const Icon(Icons.calendar_month, size: 14, color: Color(0xFF40C4FF)),
-                            const SizedBox(width: 6),
+                            const Icon(Icons.calendar_month, size: 13, color: Color(0xFF40C4FF)),
+                            const SizedBox(width: 5),
                             Text(
                               '$labelPeriodo (Alternar)',
                               style: const TextStyle(
-                                fontSize: 11,
+                                fontSize: 10.5,
                                 fontWeight: FontWeight.bold,
                                 color: Color(0xFF40C4FF),
                               ),
@@ -2102,7 +2907,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                       child: const Text(
                         'Extrato & PDF ➔',
                         style: TextStyle(
-                          fontSize: 12,
+                          fontSize: 11.5,
                           fontWeight: FontWeight.bold,
                           color: Colors.white70,
                         ),
@@ -2110,7 +2915,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 5),
                 InkWell(
                   onTap: _abrirExtratoPeriodo,
                   child: Row(
@@ -2122,7 +2927,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                           const Color(0xFF00E676),
                         ),
                       ),
-                      Container(width: 1, height: 30, color: Colors.white12),
+                      Container(width: 1, height: 28, color: Colors.white12),
                       Expanded(
                         child: _colunaResumo(
                           'NEGATIVOS (-)',
@@ -2130,7 +2935,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                           Colors.redAccent,
                         ),
                       ),
-                      Container(width: 1, height: 30, color: Colors.white12),
+                      Container(width: 1, height: 28, color: Colors.white12),
                       Expanded(
                         child: _colunaResumo(
                           liquido < 0 ? 'COMPENSAR' : 'SALDO FINAL',
@@ -2143,7 +2948,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                     ],
                   ),
                 ),
-                const SizedBox(height: 4),
+                const SizedBox(height: 3),
                 Text(
                   liquido < 0
                       ? '⚠️ Falta compensar ${_deMinutosParaTexto(liquido.abs())} ($labelPeriodo • inclui 24/12 e 31/12)'
@@ -2152,7 +2957,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                           : '⚖️ Banco zerado ($labelPeriodo • 24/12 e 31/12 compensados!)'),
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: 10.5,
                     fontWeight: FontWeight.w600,
                     color: liquido < 0 ? Colors.amberAccent : const Color(0xFF00E676),
                   ),
@@ -2170,7 +2975,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       children: [
         Text(label, style: const TextStyle(fontSize: 9.5, color: Colors.white54)),
         const SizedBox(height: 1),
-        Text(hora, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: cor)),
+        Text(hora, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: cor)),
       ],
     );
   }
@@ -2182,10 +2987,10 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
           titulo,
           style: const TextStyle(fontSize: 9.5, letterSpacing: 0.7, color: Colors.white54),
         ),
-        const SizedBox(height: 2),
+        const SizedBox(height: 1),
         Text(
           valor,
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: cor),
+          style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w900, color: cor),
         ),
       ],
     );
@@ -2194,9 +2999,9 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   Widget _miniIndicador(String label, String valor, Color cor) {
     return Column(
       children: [
-        Text(label, style: const TextStyle(fontSize: 10.5, color: Colors.white54)),
-        const SizedBox(height: 2),
-        Text(valor, style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: cor)),
+        Text(label, style: const TextStyle(fontSize: 10, color: Colors.white54)),
+        const SizedBox(height: 1),
+        Text(valor, style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: cor)),
       ],
     );
   }
@@ -2210,7 +3015,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       onTap: () => _abrirSeletorRapido(indice, titulo, bloqueado),
       borderRadius: BorderRadius.circular(16),
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 14),
+        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
         decoration: BoxDecoration(
           color: bloqueado ? const Color(0xFF191F1C) : const Color(0xFF1E1E1E),
           borderRadius: BorderRadius.circular(16),
@@ -2236,17 +3041,17 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                   child: Text(
                     titulo,
                     style: const TextStyle(
-                        fontSize: 13, color: Colors.white70, fontWeight: FontWeight.w600),
+                        fontSize: 12.5, color: Colors.white70, fontWeight: FontWeight.w600),
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 6),
+            const SizedBox(height: 5),
             Text(
               preenchido ? valor : '--:--',
               style: TextStyle(
-                fontSize: 30,
+                fontSize: 28,
                 fontWeight: FontWeight.w900,
                 color: preenchido ? Colors.white : Colors.white24,
               ),
