@@ -41,14 +41,20 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   // 0 = Entrada, 1 = Saída, 2 = Entrada Extra, 3 = Saída Extra
   Map<String, List<String>> _registros = {};
 
-  // Datas "YYYY-MM-DD" marcadas como falta/folga integral a compensar
+  // Datas "YYYY-MM-DD" marcadas manualmente como falta/folga a compensar
   Set<String> _diasFalta = {};
 
   // Datas "YYYY-MM-DD" onde o usuário desativou manualmente o almoço automático
   Set<String> _diasSemAlmoco = {};
 
+  // Datas "YYYY-MM-DD" de 24/12 ou 31/12 isentas da cobrança anual
+  Set<String> _diasRecessoIsento = {};
+
   // Meta diária em minutos (480 = 08:00 | 528 = 08:48 | 360 = 06:00)
   int _metaDiariaMinutos = 480;
+
+  // true = Banco acumulado do Ano (inclui 24/12 e 31/12) | false = Apenas Mês atual
+  bool _visaoAnual = true;
 
   bool _mostrarTurnoExtra = false;
   bool _carregando = true;
@@ -68,7 +74,9 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final jsonString = prefs.getString('registros_ponto_v1');
     final faltasLista = prefs.getStringList('dias_falta_v1');
     final semAlmocoLista = prefs.getStringList('dias_sem_almoco_v1');
+    final recessoIsentoLista = prefs.getStringList('dias_recesso_isento_v1');
     final metaSalva = prefs.getInt('meta_diaria_minutos');
+    final visaoAnualSalva = prefs.getBool('visao_anual_v1');
 
     if (jsonString != null) {
       final Map<String, dynamic> decodificado = jsonDecode(jsonString);
@@ -85,8 +93,16 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       _diasSemAlmoco = semAlmocoLista.toSet();
     }
 
+    if (recessoIsentoLista != null) {
+      _diasRecessoIsento = recessoIsentoLista.toSet();
+    }
+
     if (metaSalva != null) {
       _metaDiariaMinutos = metaSalva;
+    }
+
+    if (visaoAnualSalva != null) {
+      _visaoAnual = visaoAnualSalva;
     }
 
     setState(() {
@@ -100,7 +116,9 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     await prefs.setString('registros_ponto_v1', jsonEncode(_registros));
     await prefs.setStringList('dias_falta_v1', _diasFalta.toList());
     await prefs.setStringList('dias_sem_almoco_v1', _diasSemAlmoco.toList());
+    await prefs.setStringList('dias_recesso_isento_v1', _diasRecessoIsento.toList());
     await prefs.setInt('meta_diaria_minutos', _metaDiariaMinutos);
+    await prefs.setBool('visao_anual_v1', _visaoAnual);
   }
 
   String _chaveData(DateTime data) {
@@ -108,6 +126,22 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final m = data.month.toString().padLeft(2, '0');
     final d = data.day.toString().padLeft(2, '0');
     return '$y-$m-$d';
+  }
+
+  // Verifica se é 24/12 ou 31/12 de qualquer ano
+  bool _ehDataRecessoAnual(DateTime data) {
+    return data.month == 12 && (data.day == 24 || data.day == 31);
+  }
+
+  bool _ehChaveRecessoAnual(String chave) {
+    return chave.endsWith('-12-24') || chave.endsWith('-12-31');
+  }
+
+  bool _recessoAtivoNaChave(String chave) {
+    return _ehChaveRecessoAnual(chave) &&
+        !_diasRecessoIsento.contains(chave) &&
+        !_registros.containsKey(chave) &&
+        !_diasFalta.contains(chave);
   }
 
   List<String> _obterMarcacoesDoDia(DateTime data) {
@@ -154,6 +188,18 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     _salvarDados();
   }
 
+  void _alternarIsencaoRecessoAnual() {
+    final chave = _chaveData(_dataSelecionada);
+    setState(() {
+      if (_diasRecessoIsento.contains(chave)) {
+        _diasRecessoIsento.remove(chave);
+      } else {
+        _diasRecessoIsento.add(chave);
+      }
+    });
+    _salvarDados();
+  }
+
   void _alternarAlmocoNoDia() {
     final chave = _chaveData(_dataSelecionada);
     setState(() {
@@ -162,6 +208,13 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       } else {
         _diasSemAlmoco.add(chave);
       }
+    });
+    _salvarDados();
+  }
+
+  void _alternarVisaoPeriodo() {
+    setState(() {
+      _visaoAnual = !_visaoAnual;
     });
     _salvarDados();
   }
@@ -242,7 +295,6 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     return bruto > desconto ? (bruto - desconto) : 0;
   }
 
-  // Monta a linha completa das batidas oficiais (incluindo 12:00 e 13:30 automáticos)
   List<String> _obterBatidasCompletas(String chave, List<String> marcacoes) {
     final List<String> resultado = [];
     if (marcacoes[0].isNotEmpty) resultado.add(marcacoes[0]);
@@ -259,19 +311,28 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     return resultado;
   }
 
-  Map<String, int> _calcularResumoMensal() {
+  // Calcula Positivos (+), Negativos (-) e Soma para Compensar (Anual ou Mensal)
+  Map<String, int> _calcularResumoPeriodo({required bool anual}) {
     int positivos = 0;
     int negativos = 0;
-    final prefixoMes =
-        '${_dataSelecionada.year}-${_dataSelecionada.month.toString().padLeft(2, '0')}-';
+    final anoStr = _dataSelecionada.year.toString();
+    final prefixo = anual
+        ? '$anoStr-'
+        : '$anoStr-${_dataSelecionada.month.toString().padLeft(2, '0')}-';
 
     final Set<String> todasChaves = {
-      ..._registros.keys.where((k) => k.startsWith(prefixoMes)),
-      ..._diasFalta.where((k) => k.startsWith(prefixoMes)),
+      ..._registros.keys.where((k) => k.startsWith(prefixo)),
+      ..._diasFalta.where((k) => k.startsWith(prefixo)),
     };
 
+    // Todo ano 24/12 e 31/12 já entram automaticamente como débito para compensar
+    if (anual || _dataSelecionada.month == 12) {
+      todasChaves.add('$anoStr-12-24');
+      todasChaves.add('$anoStr-12-31');
+    }
+
     for (final chave in todasChaves) {
-      if (_diasFalta.contains(chave)) {
+      if (_diasFalta.contains(chave) || _recessoAtivoNaChave(chave)) {
         negativos += _metaDiariaMinutos;
         continue;
       }
@@ -307,7 +368,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final hoje = DateTime.now();
     final ehHoje = data.year == hoje.year && data.month == hoje.month && data.day == hoje.day;
     final prefixo = ehHoje ? 'HOJE • ' : '';
-    return '$prefixo${dias[data.weekday - 1]}, ${data.day.toString().padLeft(2, '0')}/${data.month.toString().padLeft(2, '0')}';
+    return '$prefixo${dias[data.weekday - 1]}, ${data.day.toString().padLeft(2, '0')}/${data.month.toString().padLeft(2, '0')}/${data.year}';
   }
 
   void _alternarMetaDiaria() {
@@ -473,20 +534,31 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     );
   }
 
-  void _abrirExtratoMensal() {
-    final resumo = _calcularResumoMensal();
+  void _abrirExtratoPeriodo() {
+    final resumo = _calcularResumoPeriodo(anual: _visaoAnual);
     final positivos = resumo['positivos']!;
     final negativos = resumo['negativos']!;
     final liquido = resumo['liquido']!;
 
-    final prefixoMes =
-        '${_dataSelecionada.year}-${_dataSelecionada.month.toString().padLeft(2, '0')}-';
+    final anoStr = _dataSelecionada.year.toString();
+    final prefixo = _visaoAnual
+        ? '$anoStr-'
+        : '$anoStr-${_dataSelecionada.month.toString().padLeft(2, '0')}-';
 
-    final List<String> chavesMes = {
-      ..._registros.keys.where((k) => k.startsWith(prefixoMes)),
-      ..._diasFalta.where((k) => k.startsWith(prefixoMes)),
-    }.toList()
-      ..sort();
+    final Set<String> conjuntoChaves = {
+      ..._registros.keys.where((k) => k.startsWith(prefixo)),
+      ..._diasFalta.where((k) => k.startsWith(prefixo)),
+    };
+
+    if (_visaoAnual || _dataSelecionada.month == 12) {
+      conjuntoChaves.add('$anoStr-12-24');
+      conjuntoChaves.add('$anoStr-12-31');
+    }
+
+    final List<String> chavesLista = conjuntoChaves.toList()..sort();
+    final tituloPeriodo = _visaoAnual
+        ? 'Extrato Anual $anoStr'
+        : 'Extrato ${_dataSelecionada.month.toString().padLeft(2, '0')}/$anoStr';
 
     showModalBottomSheet(
       context: context,
@@ -497,9 +569,9 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       ),
       builder: (context) {
         return DraggableScrollableSheet(
-          initialChildSize: 0.78,
+          initialChildSize: 0.80,
           minChildSize: 0.5,
-          maxChildSize: 0.92,
+          maxChildSize: 0.94,
           expand: false,
           builder: (context, scrollController) {
             return Padding(
@@ -519,7 +591,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       Text(
-                        'Extrato ${_dataSelecionada.month.toString().padLeft(2, '0')}/${_dataSelecionada.year}',
+                        tituloPeriodo,
                         style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
                       ),
                       TextButton.icon(
@@ -527,8 +599,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                         label: const Text('Copiar'),
                         onPressed: () {
                           final buffer = StringBuffer();
-                          buffer.writeln(
-                              '📊 *Espelho de Ponto (${_dataSelecionada.month.toString().padLeft(2, '0')}/${_dataSelecionada.year})*');
+                          buffer.writeln('📊 *Espelho de Ponto — $tituloPeriodo*');
                           buffer.writeln(
                               '✅ Positivos: ${_deMinutosParaTexto(positivos, mostrarSinal: true)}');
                           buffer.writeln(
@@ -536,12 +607,20 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                           buffer.writeln(
                               '⚖️ Soma para Compensar: ${_deMinutosParaTexto(liquido, mostrarSinal: true)}');
                           buffer.writeln('---');
-                          for (final c in chavesMes) {
-                            final dia = c.split('-').last;
-                            if (_diasFalta.contains(c)) {
+                          for (final c in chavesLista) {
+                            final p = c.split('-');
+                            final dataFmt = '${p[2]}/${p[1]}';
+                            if (_recessoAtivoNaChave(c)) {
                               buffer.writeln(
-                                  'Dia $dia: Falta (-${_deMinutosParaTexto(_metaDiariaMinutos)})');
-                            } else {
+                                  '$dataFmt: Recesso Anual (-${_deMinutosParaTexto(_metaDiariaMinutos)})');
+                            } else if (_ehChaveRecessoAnual(c) &&
+                                _diasRecessoIsento.contains(c) &&
+                                !_registros.containsKey(c)) {
+                              buffer.writeln('$dataFmt: Recesso Anual (Isento)');
+                            } else if (_diasFalta.contains(c)) {
+                              buffer.writeln(
+                                  '$dataFmt: Falta (-${_deMinutosParaTexto(_metaDiariaMinutos)})');
+                            } else if (_registros.containsKey(c)) {
                               final lista = _registros[c]!;
                               final trab = _calcularMinutosLiquidos(c, lista);
                               if (trab > 0) {
@@ -550,7 +629,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                                     .map((e) => e.replaceAll(' (Auto)', ''))
                                     .join(' | ');
                                 buffer.writeln(
-                                    'Dia $dia [$batidas]: ${_deMinutosParaTexto(trab)} (${_deMinutosParaTexto(diff, mostrarSinal: true)})');
+                                    '$dataFmt [$batidas]: ${_deMinutosParaTexto(trab)} (${_deMinutosParaTexto(diff, mostrarSinal: true)})');
                               }
                             }
                           }
@@ -558,7 +637,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                           Navigator.pop(context);
                           ScaffoldMessenger.of(context).showSnackBar(
                             const SnackBar(
-                              content: Text('Espelho copiado com horários de almoço incluídos!'),
+                              content: Text('Espelho copiado com recessos e almoço incluídos!'),
                               backgroundColor: Color(0xFF00C853),
                             ),
                           );
@@ -597,27 +676,80 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                   ),
                   const SizedBox(height: 14),
                   Expanded(
-                    child: chavesMes.isEmpty
+                    child: chavesLista.isEmpty
                         ? const Center(
                             child: Text(
-                              'Nenhum registro lançado neste mês.',
+                              'Nenhum registro lançado neste período.',
                               style: TextStyle(color: Colors.white54),
                             ),
                           )
                         : ListView.separated(
                             controller: scrollController,
-                            itemCount: chavesMes.length,
+                            itemCount: chavesLista.length,
                             separatorBuilder: (_, __) => const Divider(color: Colors.white10),
                             itemBuilder: (context, idx) {
-                              final chave = chavesMes[idx];
+                              final chave = chavesLista[idx];
                               final partes = chave.split('-');
                               final dataFmt = '${partes[2]}/${partes[1]}';
-                              final ehFalta = _diasFalta.contains(chave);
 
-                              if (ehFalta) {
+                              void irParaData() {
+                                setState(() {
+                                  _dataSelecionada = DateTime(
+                                    int.parse(partes[0]),
+                                    int.parse(partes[1]),
+                                    int.parse(partes[2]),
+                                  );
+                                  _verificarTurnoExtraNaData();
+                                });
+                                Navigator.pop(context);
+                              }
+
+                              if (_recessoAtivoNaChave(chave)) {
                                 return ListTile(
                                   dense: true,
                                   contentPadding: EdgeInsets.zero,
+                                  onTap: irParaData,
+                                  title: Text('Dia $dataFmt • Recesso Anual ($dataFmt)',
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.bold, color: Colors.amberAccent)),
+                                  subtitle: const Text(
+                                      'Folga anual já contabilizada como negativa p/ compensar',
+                                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                                  trailing: Text(
+                                    '-${_deMinutosParaTexto(_metaDiariaMinutos)}',
+                                    style: const TextStyle(
+                                      color: Colors.redAccent,
+                                      fontWeight: FontWeight.w900,
+                                      fontSize: 15,
+                                    ),
+                                  ),
+                                );
+                              }
+
+                              if (_ehChaveRecessoAnual(chave) &&
+                                  _diasRecessoIsento.contains(chave) &&
+                                  !_registros.containsKey(chave)) {
+                                return ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  onTap: irParaData,
+                                  title: Text('Dia $dataFmt • Recesso Anual (Isento)',
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.bold, color: Colors.white60)),
+                                  subtitle: const Text('Desconto desativado manualmente',
+                                      style: TextStyle(color: Colors.white38, fontSize: 12)),
+                                  trailing: const Text(
+                                    '00h 00m',
+                                    style: TextStyle(color: Colors.white54, fontSize: 14),
+                                  ),
+                                );
+                              }
+
+                              if (_diasFalta.contains(chave)) {
+                                return ListTile(
+                                  dense: true,
+                                  contentPadding: EdgeInsets.zero,
+                                  onTap: irParaData,
                                   title: Text('Dia $dataFmt • Falta / A Compensar',
                                       style: const TextStyle(fontWeight: FontWeight.bold)),
                                   subtitle: const Text('Jornada integral em débito',
@@ -641,17 +773,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                               return ListTile(
                                 dense: true,
                                 contentPadding: EdgeInsets.zero,
-                                onTap: () {
-                                  setState(() {
-                                    _dataSelecionada = DateTime(
-                                      int.parse(partes[0]),
-                                      int.parse(partes[1]),
-                                      int.parse(partes[2]),
-                                    );
-                                    _verificarTurnoExtraNaData();
-                                  });
-                                  Navigator.pop(context);
-                                },
+                                onTap: irParaData,
                                 title: Text(
                                   'Dia $dataFmt • Total: ${_deMinutosParaTexto(trab)}',
                                   style: const TextStyle(fontWeight: FontWeight.bold),
@@ -710,8 +832,12 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     }
 
     final chaveHoje = _chaveData(_dataSelecionada);
+    final ehDataRecesso = _ehDataRecessoAnual(_dataSelecionada);
+    final recessoAtivoHoje = _recessoAtivoNaChave(chaveHoje);
+    final recessoIsentoHoje = ehDataRecesso && _diasRecessoIsento.contains(chaveHoje);
     final diaMarcadoFalta = _diasFalta.contains(chaveHoje);
     final almocoDesativadoHoje = _diasSemAlmoco.contains(chaveHoje);
+
     final marcacoes = _obterMarcacoesDoDia(_dataSelecionada);
     final almocoInfo = _obterInfoAlmocoAutomatico(chaveHoje, marcacoes);
     final almocoAtivo = almocoInfo['ativo'] == true;
@@ -720,7 +846,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final trabalhadoMin = _calcularMinutosLiquidos(chaveHoje, marcacoes);
 
     final int saldoDiaMin;
-    if (diaMarcadoFalta) {
+    if (recessoAtivoHoje || diaMarcadoFalta) {
       saldoDiaMin = -_metaDiariaMinutos;
     } else if (trabalhadoMin > 0) {
       saldoDiaMin = trabalhadoMin - _metaDiariaMinutos;
@@ -728,12 +854,13 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       saldoDiaMin = 0;
     }
 
-    final resumoMes = _calcularResumoMensal();
-    final positivosMes = resumoMes['positivos']!;
-    final negativosMes = resumoMes['negativos']!;
-    final liquidoMes = resumoMes['liquido']!;
+    final resumo = _calcularResumoPeriodo(anual: _visaoAnual);
+    final positivos = resumo['positivos']!;
+    final negativos = resumo['negativos']!;
+    final liquido = resumo['liquido']!;
 
     final temPendencia = !diaMarcadoFalta &&
+        !recessoAtivoHoje &&
         ((marcacoes[0].isNotEmpty && marcacoes[1].isEmpty) ||
             (marcacoes[2].isNotEmpty && marcacoes[3].isEmpty));
 
@@ -742,6 +869,10 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
         marcacoes[2].isEmpty &&
         marcacoes[3].isEmpty;
 
+    final labelPeriodo = _visaoAnual
+        ? 'Ano ${_dataSelecionada.year}'
+        : '${_dataSelecionada.month.toString().padLeft(2, '0')}/${_dataSelecionada.year}';
+
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.transparent,
@@ -749,9 +880,9 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
         title: const Text('Ponto Fácil TDAH', style: TextStyle(fontWeight: FontWeight.bold)),
         actions: [
           IconButton(
-            tooltip: 'Extrato do Mês',
+            tooltip: 'Extrato',
             icon: const Icon(Icons.receipt_long_rounded, color: Color(0xFF40C4FF)),
-            onPressed: _abrirExtratoMensal,
+            onPressed: _abrirExtratoPeriodo,
           ),
           TextButton.icon(
             onPressed: _alternarMetaDiaria,
@@ -786,7 +917,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                       context: context,
                       initialDate: _dataSelecionada,
                       firstDate: DateTime(2024),
-                      lastDate: DateTime(2030),
+                      lastDate: DateTime(2035),
                     );
                     if (escolhida != null) {
                       setState(() {
@@ -797,7 +928,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                   },
                   child: Text(
                     _formatarDataTopo(_dataSelecionada),
-                    style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                   ),
                 ),
                 IconButton(
@@ -810,8 +941,8 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
 
           // Card Principal do Dia
           Container(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            padding: const EdgeInsets.all(16),
+            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
               gradient: const LinearGradient(
                 colors: [Color(0xFF1F2937), Color(0xFF111827)],
@@ -820,46 +951,56 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
               ),
               borderRadius: BorderRadius.circular(20),
               border: Border.all(
-                color: diaMarcadoFalta
-                    ? Colors.redAccent
-                    : (temPendencia ? Colors.amberAccent : Colors.white12),
+                color: recessoAtivoHoje
+                    ? Colors.amberAccent
+                    : (diaMarcadoFalta
+                        ? Colors.redAccent
+                        : (temPendencia ? Colors.amberAccent : Colors.white12)),
               ),
             ),
             child: Column(
               children: [
                 Text(
-                  diaMarcadoFalta ? 'DIA MARCADO A COMPENSAR' : 'TOTAL TRABALHADO NO DIA',
+                  recessoAtivoHoje
+                      ? 'RECESSO ANUAL (${_dataSelecionada.day}/12) • A COMPENSAR'
+                      : (diaMarcadoFalta
+                          ? 'DIA MARCADO A COMPENSAR'
+                          : 'TOTAL TRABALHADO NO DIA'),
                   style: TextStyle(
                     fontSize: 11,
-                    letterSpacing: 1.2,
-                    color: diaMarcadoFalta ? Colors.redAccent : Colors.white60,
+                    letterSpacing: 1.1,
+                    color: recessoAtivoHoje
+                        ? Colors.amberAccent
+                        : (diaMarcadoFalta ? Colors.redAccent : Colors.white60),
                     fontWeight: FontWeight.bold,
                   ),
                 ),
-                const SizedBox(height: 4),
+                const SizedBox(height: 2),
                 Text(
-                  diaMarcadoFalta ? '00h 00m' : _deMinutosParaTexto(trabalhadoMin),
+                  (recessoAtivoHoje || diaMarcadoFalta)
+                      ? '00h 00m'
+                      : _deMinutosParaTexto(trabalhadoMin),
                   style: TextStyle(
-                    fontSize: 42,
+                    fontSize: 40,
                     fontWeight: FontWeight.w900,
-                    color: diaMarcadoFalta ? Colors.white38 : Colors.white,
+                    color: (recessoAtivoHoje || diaMarcadoFalta) ? Colors.white38 : Colors.white,
                   ),
                 ),
                 if (temPendencia)
                   const Padding(
-                    padding: EdgeInsets.only(top: 4),
+                    padding: EdgeInsets.only(top: 2),
                     child: Text(
                       '⚠️ Preencha a Saída para calcular o total',
                       style: TextStyle(color: Colors.amberAccent, fontSize: 12),
                     ),
                   ),
-                const Divider(height: 20, color: Colors.white12),
+                const Divider(height: 18, color: Colors.white12),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceAround,
                   children: [
                     _miniIndicador(
                       'Saldo do Dia',
-                      (trabalhadoMin == 0 && !diaMarcadoFalta)
+                      (trabalhadoMin == 0 && !diaMarcadoFalta && !recessoAtivoHoje)
                           ? '00h 00m'
                           : _deMinutosParaTexto(saldoDiaMin, mostrarSinal: true),
                       saldoDiaMin >= 0 ? const Color(0xFF00E676) : Colors.redAccent,
@@ -883,7 +1024,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                                       ? '${almocoInfo['saida']} às ${almocoInfo['retorno']} (-${_deMinutosParaTexto(minutosAlmoco)})'
                                       : '12:00 às 13:30 (Auto)'),
                               style: TextStyle(
-                                fontSize: 14,
+                                fontSize: 13,
                                 fontWeight: FontWeight.bold,
                                 color: almocoDesativadoHoje
                                     ? Colors.white54
@@ -903,7 +1044,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
           // Cards Principais (Entrada e Saída) + Linha Automática do Dia
           Expanded(
             child: ListView(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
               children: [
                 Row(
                   children: [
@@ -913,11 +1054,10 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                   ],
                 ),
 
-                // Faixa visual mostrando as 4 marcações oficiais geradas
-                if (almocoAtivo && !diaMarcadoFalta) ...[
+                if (almocoAtivo && !diaMarcadoFalta && !recessoAtivoHoje) ...[
                   const SizedBox(height: 10),
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                     decoration: BoxDecoration(
                       color: const Color(0xFF1A232E),
                       borderRadius: BorderRadius.circular(14),
@@ -939,7 +1079,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                 ],
 
                 if (_mostrarTurnoExtra) ...[
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 10),
                   Row(
                     children: [
                       Expanded(child: _cardMarcacao(2, 'Entrada Extra', marcacoes[2], true)),
@@ -948,7 +1088,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                     ],
                   ),
                 ] else ...[
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 6),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
@@ -957,7 +1097,22 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                         icon: const Icon(Icons.add_circle_outline, size: 17),
                         label: const Text('Turno Extra', style: TextStyle(fontSize: 13)),
                       ),
-                      if (diaVazio)
+                      if (diaVazio && ehDataRecesso)
+                        TextButton.icon(
+                          onPressed: _alternarIsencaoRecessoAnual,
+                          icon: Icon(
+                            recessoIsentoHoje ? Icons.restore : Icons.event_available_rounded,
+                            size: 17,
+                            color: Colors.amberAccent,
+                          ),
+                          label: Text(
+                            recessoIsentoHoje
+                                ? 'Reativar Recesso (-${_deMinutosParaTexto(_metaDiariaMinutos)})'
+                                : 'Isentar Recesso',
+                            style: const TextStyle(color: Colors.amberAccent, fontSize: 13),
+                          ),
+                        )
+                      else if (diaVazio)
                         TextButton.icon(
                           onPressed: _alternarDiaFalta,
                           icon: Icon(
@@ -980,23 +1135,68 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
           ),
 
           // Rodapé Completo: Positivos (+), Negativos (-) e Soma para Compensar
-          InkWell(
-            onTap: _abrirExtratoMensal,
-            child: Container(
-              padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
-              decoration: const BoxDecoration(
-                color: Color(0xFF1A1A1A),
-                border: Border(top: BorderSide(color: Colors.white12)),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Row(
+          Container(
+            padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+            decoration: const BoxDecoration(
+              color: Color(0xFF1A1A1A),
+              border: Border(top: BorderSide(color: Colors.white12)),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // Barra superior do rodapé: alterna Ano (inclui 24/12 e 31/12) vs Mês
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    InkWell(
+                      onTap: _alternarVisaoPeriodo,
+                      borderRadius: BorderRadius.circular(8),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF262626),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.white12),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.calendar_month, size: 14, color: Color(0xFF40C4FF)),
+                            const SizedBox(width: 6),
+                            Text(
+                              '$labelPeriodo (Toque p/ alternar)',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: Color(0xFF40C4FF),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    InkWell(
+                      onTap: _abrirExtratoPeriodo,
+                      child: const Text(
+                        'Ver Extrato ➔',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white70,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                InkWell(
+                  onTap: _abrirExtratoPeriodo,
+                  child: Row(
                     children: [
                       Expanded(
                         child: _colunaResumo(
                           'POSITIVOS (+)',
-                          positivosMes > 0 ? '+${_deMinutosParaTexto(positivosMes)}' : '00h 00m',
+                          positivos > 0 ? '+${_deMinutosParaTexto(positivos)}' : '00h 00m',
                           const Color(0xFF00E676),
                         ),
                       ),
@@ -1004,42 +1204,38 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                       Expanded(
                         child: _colunaResumo(
                           'NEGATIVOS (-)',
-                          negativosMes > 0 ? '-${_deMinutosParaTexto(negativosMes)}' : '00h 00m',
+                          negativos > 0 ? '-${_deMinutosParaTexto(negativos)}' : '00h 00m',
                           Colors.redAccent,
                         ),
                       ),
                       Container(width: 1, height: 32, color: Colors.white12),
                       Expanded(
                         child: _colunaResumo(
-                          liquidoMes < 0 ? 'COMPENSAR' : 'SALDO FINAL',
-                          _deMinutosParaTexto(liquidoMes, mostrarSinal: true),
-                          liquidoMes < 0
+                          liquido < 0 ? 'COMPENSAR' : 'SALDO FINAL',
+                          _deMinutosParaTexto(liquido, mostrarSinal: true),
+                          liquido < 0
                               ? Colors.amberAccent
-                              : (liquidoMes > 0 ? const Color(0xFF40C4FF) : Colors.white),
+                              : (liquido > 0 ? const Color(0xFF40C4FF) : Colors.white),
                         ),
                       ),
                     ],
                   ),
-                  const SizedBox(height: 6),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        liquidoMes < 0
-                            ? '⚠️ Falta compensar ${_deMinutosParaTexto(liquidoMes.abs())} • Toque p/ extrato'
-                            : (liquidoMes > 0
-                                ? '✅ Crédito de ${_deMinutosParaTexto(liquidoMes)} • Toque p/ extrato'
-                                : '⚖️ Banco zerado (tudo compensado) • Toque p/ extrato'),
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: liquidoMes < 0 ? Colors.amberAccent : Colors.white60,
-                        ),
-                      ),
-                    ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  liquido < 0
+                      ? '⚠️ Falta compensar ${_deMinutosParaTexto(liquido.abs())} ($labelPeriodo • já inclui 24/12 e 31/12)'
+                      : (liquido > 0
+                          ? '✅ Crédito de ${_deMinutosParaTexto(liquido)} ($labelPeriodo • 24/12 e 31/12 já pagos!)'
+                          : '⚖️ Banco zerado ($labelPeriodo • 24/12 e 31/12 compensados!)'),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: liquido < 0 ? Colors.amberAccent : const Color(0xFF00E676),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ],
@@ -1091,7 +1287,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       onTap: () => _abrirSeletorRapido(indice, titulo),
       borderRadius: BorderRadius.circular(18),
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
+        padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 16),
         decoration: BoxDecoration(
           color: const Color(0xFF1E1E1E),
           borderRadius: BorderRadius.circular(18),
@@ -1120,7 +1316,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                 ),
               ],
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             Text(
               preenchido ? valor : '--:--',
               style: TextStyle(
