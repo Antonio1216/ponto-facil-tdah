@@ -508,7 +508,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final int ciclosCompletos = anosEmpresa;
 
     // Lista de ciclos aquisitivos já concluídos (1, 2, ...)
-    final List> ciclosConcluidos = [];
+    final ciclosConcluidos = List.empty(growable: true);
     for (int c = 1; c <= ciclosCompletos; c++) {
       final inicioAq = _adicionarMeses(contratacao, (c - 1) * 12);
       final fimAq = _adicionarMeses(contratacao, c * 12).subtract(const Duration(days: 1));
