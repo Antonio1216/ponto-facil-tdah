@@ -12,7 +12,68 @@ jobs:
         with:
           channel: 'stable'
       - run: flutter create --project-name ponto_facil_tdah --platforms=android .
-      - run: flutter pub add shared_preferences
+      - run: |
+          python3 - << 'PY'
+          import os, re
+
+          # Configura coreLibraryDesugaring e minSdk no Gradle (Groovy ou Kotlin DSL)
+          for path in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
+              if os.path.exists(path):
+                  txt = open(path, encoding="utf-8").read()
+                  is_kts = path.endswith(".kts")
+                  desugar_flag = "isCoreLibraryDesugaringEnabled = true" if is_kts else "coreLibraryDesugaringEnabled true"
+                  desugar_dep = 'coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")' if is_kts else "coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
+
+                  if "CoreLibraryDesugaringEnabled" not in txt and "coreLibraryDesugaringEnabled" not in txt:
+                      txt = re.sub(
+                          r'(compileOptions\s*\{)',
+                          r'\1\n        ' + desugar_flag,
+                          txt,
+                          count=1
+                      )
+                  txt = re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion', 'minSdk = 21', txt)
+                  txt = re.sub(r'minSdkVersion\s+flutter\.minSdkVersion', 'minSdkVersion 21', txt)
+
+                  if "desugar_jdk_libs" not in txt:
+                      if "dependencies {" in txt:
+                          txt = txt.replace("dependencies {", f"dependencies {{\n    {desugar_dep}", 1)
+                      else:
+                          txt += f"\ndependencies {{\n    {desugar_dep}\n}}\n"
+                  open(path, "w", encoding="utf-8").write(txt)
+
+          # Adiciona permissoes e receivers de alarme no AndroidManifest.xml
+          manifest = "android/app/src/main/AndroidManifest.xml"
+          if os.path.exists(manifest):
+              mtxt = open(manifest, encoding="utf-8").read()
+              perms = """
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+              """
+              receivers = """
+                  <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver" />
+                  <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                          <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+                          <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
+                      </intent-filter>
+                  </receiver>
+              """
+              if "POST_NOTIFICATIONS" not in mtxt:
+                  mtxt = mtxt.replace("<application", perms + "\n    <application", 1)
+              if "ScheduledNotificationReceiver" not in mtxt:
+                  mtxt = mtxt.replace("</application>", receivers + "\n    </application>", 1)
+              open(manifest, "w", encoding="utf-8").write(mtxt)
+          PY
+      - run: flutter pub add shared_preferences "flutter_local_notifications:^18.0.1" "timezone:^0.9.4" "pdf:^3.11.1" "printing:^5.13.4"
+      - run: |
+          if [ -f ponto.keystore ]; then
+            mkdir -p ~/.android && cp ponto.keystore ~/.android/debug.keystore
+          fi
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
