@@ -67,7 +67,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   // Datas "YYYY-MM-DD" onde o usuário desativou manualmente o almoço automático
   Set<String> _diasSemAlmoco = {};
 
-  // Datas "YYYY-MM-DD" de 24/12 ou 31/12 isentas da cobrança anual
+  // Datas "YYYY-MM-DD" de 24/12, 31/12 ou Quarta de Cinzas isentas da cobrança anual
   Set<String> _diasRecessoIsento = {};
 
   // Dados do colaborador para o relatório PDF
@@ -93,7 +93,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   // Meta diária em minutos (480 = 08:00 | 528 = 08:48 | 360 = 06:00)
   int _metaDiariaMinutos = 480;
 
-  // true = Banco acumulado do Ano (inclui 24/12 e 31/12) | false = Apenas Mês atual
+  // true = Banco acumulado do Ano (inclui 24/12, 31/12 e Quarta de Cinzas) | false = Apenas Mês atual
   bool _visaoAnual = true;
 
   bool _mostrarTurnoExtra = false;
@@ -209,12 +209,55 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     return '${data.day.toString().padLeft(2, '0')}/${data.month.toString().padLeft(2, '0')}/${data.year}';
   }
 
+  // --- DIAS DE DÉBITO ANUAL ---
+  // 24/12 e 31/12 descontam 08h30 cada, e a Quarta-feira de Cinzas desconta 09h30 (total 26h30).
+  static const int _debitoNatalAnoNovoMin = 8 * 60 + 30;
+  static const int _debitoQuartaCinzasMin = 9 * 60 + 30;
+
+  // Páscoa pelo algoritmo de Meeus/Jones/Butcher; a Quarta de Cinzas cai 46 dias antes.
+  DateTime _quartaDeCinzas(int ano) {
+    final a = ano % 19, b = ano ~/ 100, c = ano % 100;
+    final d = b ~/ 4, e = b % 4, f = (b + 8) ~/ 25, g = (b - f + 1) ~/ 3;
+    final h = (19 * a + b - d - g + 15) % 30;
+    final i = c ~/ 4, k = c % 4;
+    final l = (32 + 2 * e + 2 * i - h - k) % 7;
+    final m = (a + 11 * h + 22 * l) ~/ 451;
+    final mes = (h + l - 7 * m + 114) ~/ 31;
+    final dia = ((h + l - 7 * m + 114) % 31) + 1;
+    return DateTime(ano, mes, dia - 46);
+  }
+
+  bool _ehChaveQuartaDeCinzas(String chave) {
+    final data = _parseChaveData(chave);
+    return data != null && _chaveData(_quartaDeCinzas(data.year)) == chave;
+  }
+
   bool _ehDataRecessoAnual(DateTime data) {
-    return data.month == 12 && (data.day == 24 || data.day == 31);
+    return _ehChaveRecessoAnual(_chaveData(data));
   }
 
   bool _ehChaveRecessoAnual(String chave) {
-    return chave.endsWith('-12-24') || chave.endsWith('-12-31');
+    return chave.endsWith('-12-24') || chave.endsWith('-12-31') || _ehChaveQuartaDeCinzas(chave);
+  }
+
+  int _debitoRecesso(String chave) {
+    return _ehChaveQuartaDeCinzas(chave) ? _debitoQuartaCinzasMin : _debitoNatalAnoNovoMin;
+  }
+
+  String _nomeRecesso(String chave) {
+    return _ehChaveQuartaDeCinzas(chave) ? 'Quarta de Cinzas' : 'Recesso Anual';
+  }
+
+  // Dias de débito que caem no ano (mes == null) ou no mês informado.
+  List<String> _chavesRecessoNoPeriodo(int ano, int? mes) {
+    final todas = [
+      _chaveData(_quartaDeCinzas(ano)),
+      '$ano-12-24',
+      '$ano-12-31',
+    ];
+    if (mes == null) return todas;
+    final prefixoMes = '$ano-${mes.toString().padLeft(2, '0')}-';
+    return todas.where((c) => c.startsWith(prefixoMes)).toList();
   }
 
   bool _recessoAtivoNaChave(String chave) {
@@ -427,7 +470,38 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     return total;
   }
 
-  int _calcularMinutosLiquidos(String chave, List<String> marcacoes) {
+  // --- TOLERÂNCIAS DE BATIDA (comparadas ao horário contratual) ---
+  // Entrada: até 5 min de atraso ou até 10 min adiantada conta como no horário.
+  // Saída: até 5 min antes ou até 10 min depois conta como no horário.
+  // Passou do limite, vale a diferença inteira (6 min de atraso descontam 6 min).
+  static const int _tolAtrasoEntrada = 5;
+  static const int _tolEntradaAntecipada = 10;
+  static const int _tolSaidaAntecipada = 5;
+  static const int _tolSaidaExtra = 10;
+
+  List<String> _aplicarTolerancias(List<String> marcacoes) {
+    final ajustadas = List<String>.from(marcacoes);
+    final ent = _paraMinutos(ajustadas[0]);
+    final entPadrao = _paraMinutos(_horarioEntradaPadrao);
+    if (ent != null && entPadrao != null) {
+      final dif = ent - entPadrao; // positivo = atraso
+      if (dif >= -_tolEntradaAntecipada && dif <= _tolAtrasoEntrada) {
+        ajustadas[0] = _horarioEntradaPadrao;
+      }
+    }
+    final sai = _paraMinutos(ajustadas[1]);
+    final saiPadrao = _paraMinutos(_horarioSaidaPadrao);
+    if (sai != null && saiPadrao != null) {
+      final dif = sai - saiPadrao; // positivo = saiu depois
+      if (dif >= -_tolSaidaAntecipada && dif <= _tolSaidaExtra) {
+        ajustadas[1] = _horarioSaidaPadrao;
+      }
+    }
+    return ajustadas;
+  }
+
+  int _calcularMinutosLiquidos(String chave, List<String> marcacoesReais) {
+    final marcacoes = _aplicarTolerancias(marcacoesReais);
     final bruto = _calcularMinutosBrutos(marcacoes);
     if (bruto == 0) return 0;
     final almoco = _obterInfoAlmocoAutomatico(chave, marcacoes);
@@ -1112,14 +1186,16 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       ..._diasFalta.where((k) => k.startsWith(prefixo)),
     };
 
-    if (anual || _dataSelecionada.month == 12) {
-      todasChaves.add('$anoStr-12-24');
-      todasChaves.add('$anoStr-12-31');
-    }
+    todasChaves.addAll(
+        _chavesRecessoNoPeriodo(_dataSelecionada.year, anual ? null : _dataSelecionada.month));
 
     for (final chave in todasChaves) {
-      if (_diasFalta.contains(chave) || _recessoAtivoNaChave(chave)) {
+      if (_diasFalta.contains(chave)) {
         negativos += _metaDiariaMinutos;
+        continue;
+      }
+      if (_recessoAtivoNaChave(chave)) {
+        negativos += _debitoRecesso(chave);
         continue;
       }
       if (_registros.containsKey(chave)) {
@@ -1526,10 +1602,8 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       ..._diasFalta.where((k) => k.startsWith(prefixo)),
     };
 
-    if (_visaoAnual || _dataSelecionada.month == 12) {
-      conjuntoChaves.add('$anoStr-12-24');
-      conjuntoChaves.add('$anoStr-12-31');
-    }
+    conjuntoChaves.addAll(
+        _chavesRecessoNoPeriodo(_dataSelecionada.year, _visaoAnual ? null : _dataSelecionada.month));
 
     final List<String> chavesLista = conjuntoChaves.toList()..sort();
     final tituloPeriodo = _visaoAnual ? 'Ano $anoStr' : '$mesStr/$anoStr';
@@ -1752,14 +1826,14 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                     '-',
                     '-',
                     '00h 00m',
-                    '-${_deMinutosParaTexto(_metaDiariaMinutos)}',
-                    'Recesso Anual',
+                    '-${_deMinutosParaTexto(_debitoRecesso(c))}',
+                    _nomeRecesso(c),
                   ];
                 }
                 if (_ehChaveRecessoAnual(c) &&
                     _diasRecessoIsento.contains(c) &&
                     !_registros.containsKey(c)) {
-                  return [dataFmt, '-', '-', '-', '-', '00h 00m', '00h 00m', 'Recesso Isento'];
+                  return [dataFmt, '-', '-', '-', '-', '00h 00m', '00h 00m', '${_nomeRecesso(c)} (Isento)'];
                 }
                 if (_diasFalta.contains(c)) {
                   return [
@@ -2027,10 +2101,8 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       ..._diasFalta.where((k) => k.startsWith(prefixo)),
     };
 
-    if (_visaoAnual || _dataSelecionada.month == 12) {
-      conjuntoChaves.add('$anoStr-12-24');
-      conjuntoChaves.add('$anoStr-12-31');
-    }
+    conjuntoChaves.addAll(
+        _chavesRecessoNoPeriodo(_dataSelecionada.year, _visaoAnual ? null : _dataSelecionada.month));
 
     final List<String> chavesLista = conjuntoChaves.toList()..sort();
     final tituloPeriodo = _visaoAnual
@@ -2104,11 +2176,11 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                             final dataFmt = '${p[2]}/${p[1]}';
                             if (_recessoAtivoNaChave(c)) {
                               buffer.writeln(
-                                  '$dataFmt: Recesso Anual (-${_deMinutosParaTexto(_metaDiariaMinutos)})');
+                                  '$dataFmt: ${_nomeRecesso(c)} (-${_deMinutosParaTexto(_debitoRecesso(c))})');
                             } else if (_ehChaveRecessoAnual(c) &&
                                 _diasRecessoIsento.contains(c) &&
                                 !_registros.containsKey(c)) {
-                              buffer.writeln('$dataFmt: Recesso Anual (Isento)');
+                              buffer.writeln('$dataFmt: ${_nomeRecesso(c)} (Isento)');
                             } else if (_diasFalta.contains(c)) {
                               buffer.writeln(
                                   '$dataFmt: Falta (-${_deMinutosParaTexto(_metaDiariaMinutos)})');
@@ -2202,14 +2274,14 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                                   dense: true,
                                   contentPadding: EdgeInsets.zero,
                                   onTap: irParaData,
-                                  title: Text('Dia $dataFmt • Recesso Anual',
+                                  title: Text('Dia $dataFmt • ${_nomeRecesso(chave)}',
                                       style: const TextStyle(
                                           fontWeight: FontWeight.bold, color: Colors.amberAccent)),
                                   subtitle: const Text(
                                       'Folga anual contabilizada como negativa p/ compensar',
                                       style: TextStyle(color: Colors.white54, fontSize: 12)),
                                   trailing: Text(
-                                    '-${_deMinutosParaTexto(_metaDiariaMinutos)}',
+                                    '-${_deMinutosParaTexto(_debitoRecesso(chave))}',
                                     style: const TextStyle(
                                       color: Colors.redAccent,
                                       fontWeight: FontWeight.w900,
@@ -2226,7 +2298,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                                   dense: true,
                                   contentPadding: EdgeInsets.zero,
                                   onTap: irParaData,
-                                  title: Text('Dia $dataFmt • Recesso Anual (Isento)',
+                                  title: Text('Dia $dataFmt • ${_nomeRecesso(chave)} (Isento)',
                                       style: const TextStyle(
                                           fontWeight: FontWeight.bold, color: Colors.white60)),
                                   trailing: const Text('00h 00m',
@@ -2364,8 +2436,10 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final trabalhadoMin = _calcularMinutosLiquidos(chaveHoje, marcacoes);
 
     final int saldoDiaMin;
-    if (recessoAtivoHoje || diaMarcadoFalta) {
+    if (diaMarcadoFalta) {
       saldoDiaMin = -_metaDiariaMinutos;
+    } else if (recessoAtivoHoje) {
+      saldoDiaMin = -_debitoRecesso(chaveHoje);
     } else if (trabalhadoMin > 0) {
       saldoDiaMin = trabalhadoMin - _metaDiariaMinutos;
     } else {
@@ -2596,7 +2670,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                   children: [
                     Text(
                       recessoAtivoHoje
-                          ? 'RECESSO ANUAL (${_dataSelecionada.day}/12) • A COMPENSAR'
+                          ? '${_nomeRecesso(chaveHoje).toUpperCase()} • A COMPENSAR'
                           : (diaMarcadoFalta
                               ? 'DIA MARCADO A COMPENSAR'
                               : 'TOTAL TRABALHADO NO DIA'),
@@ -2836,7 +2910,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                           ),
                           label: Text(
                             recessoIsentoHoje
-                                ? 'Reativar Recesso (-${_deMinutosParaTexto(_metaDiariaMinutos)})'
+                                ? 'Reativar Débito (-${_deMinutosParaTexto(_debitoRecesso(chaveHoje))})'
                                 : 'Isentar Recesso',
                             style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
                           ),
@@ -2951,10 +3025,10 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                 const SizedBox(height: 3),
                 Text(
                   liquido < 0
-                      ? '⚠️ Falta compensar ${_deMinutosParaTexto(liquido.abs())} ($labelPeriodo • inclui 24/12 e 31/12)'
+                      ? '⚠️ Falta compensar ${_deMinutosParaTexto(liquido.abs())} ($labelPeriodo • inclui dias de débito)'
                       : (liquido > 0
-                          ? '✅ Crédito de ${_deMinutosParaTexto(liquido)} ($labelPeriodo • 24/12 e 31/12 pagos!)'
-                          : '⚖️ Banco zerado ($labelPeriodo • 24/12 e 31/12 compensados!)'),
+                          ? '✅ Crédito de ${_deMinutosParaTexto(liquido)} ($labelPeriodo • dias de débito pagos!)'
+                          : '⚖️ Banco zerado ($labelPeriodo • dias de débito compensados!)'),
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 10.5,
