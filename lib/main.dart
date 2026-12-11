@@ -77,7 +77,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   String _setorColaborador = '';
 
   // Dados contratuais: Horário de Trabalho, Data de Contratação e Ciclos de Férias Gozados
-  String _horarioEntradaPadrao = '08:00';
+  String _horarioEntradaPadrao = '07:30';
   String _horarioSaidaPadrao = '17:30';
   String _intervaloInicioPadrao = '12:00';
   String _intervaloFimPadrao = '13:30';
@@ -90,8 +90,9 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   bool _alarmeSaidaAtivo = false;
   String _horaAlarmeSaida = '17:35';
 
-  // Meta diária em minutos (480 = 08:00 | 528 = 08:48 | 360 = 06:00)
-  int _metaDiariaMinutos = 480;
+  // Meta diária em minutos (510 = 08:30 | 480 = 08:00 | 528 = 08:48 | 360 = 06:00)
+  // 08:30 é a jornada de 07:30 às 17:30 com 1h30 de almoço.
+  int _metaDiariaMinutos = 510;
 
   // true = Banco acumulado do Ano (inclui 24/12, 31/12 e Quarta de Cinzas) | false = Apenas Mês atual
   bool _visaoAnual = true;
@@ -147,11 +148,25 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     _funcaoColaborador = prefs.getString('colab_funcao') ?? '';
     _setorColaborador = prefs.getString('colab_setor') ?? '';
 
-    _horarioEntradaPadrao = prefs.getString('contrato_entrada') ?? '08:00';
+    _horarioEntradaPadrao = prefs.getString('contrato_entrada') ?? '07:30';
     _horarioSaidaPadrao = prefs.getString('contrato_saida') ?? '17:30';
     _intervaloInicioPadrao = prefs.getString('contrato_int_inicio') ?? '12:00';
     _intervaloFimPadrao = prefs.getString('contrato_int_fim') ?? '13:30';
     _dataContratacaoStr = prefs.getString('contrato_data_admissao') ?? '';
+
+    // A jornada real é 07:30–17:30. Quem ainda tem o padrão antigo (08:00–17:30, meta 08:00)
+    // passa uma única vez para 07:30 e meta 08:30; quem já mudou o horário não é afetado.
+    if (prefs.getBool('jornada_0730_v1') != true) {
+      if (_horarioEntradaPadrao == '08:00' &&
+          _horarioSaidaPadrao == '17:30' &&
+          _metaDiariaMinutos == 480) {
+        _horarioEntradaPadrao = '07:30';
+        _metaDiariaMinutos = 510;
+        await prefs.setString('contrato_entrada', _horarioEntradaPadrao);
+        await prefs.setInt('meta_diaria_minutos', _metaDiariaMinutos);
+      }
+      await prefs.setBool('jornada_0730_v1', true);
+    }
 
     _alarmeEntradaAtivo = prefs.getBool('alarme_entrada_ativo') ?? false;
     _horaAlarmeEntrada = prefs.getString('alarme_entrada_hora') ?? '08:05';
@@ -2136,12 +2151,14 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
 
   void _alternarMetaDiaria() {
     setState(() {
-      if (_metaDiariaMinutos == 480) {
+      if (_metaDiariaMinutos == 510) {
+        _metaDiariaMinutos = 480; // 08h 00m
+      } else if (_metaDiariaMinutos == 480) {
         _metaDiariaMinutos = 528; // 08h 48m
       } else if (_metaDiariaMinutos == 528) {
         _metaDiariaMinutos = 360; // 06h 00m
       } else {
-        _metaDiariaMinutos = 480; // 08h 00m
+        _metaDiariaMinutos = 510; // 08h 30m
       }
     });
     _salvarDados();
