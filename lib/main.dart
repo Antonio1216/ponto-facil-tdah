@@ -116,18 +116,23 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     final metaSalva = prefs.getInt('meta_diaria_minutos');
     final visaoAnualSalva = prefs.getBool('visao_anual_v1');
 
+    // Dados ilegíveis não podem travar o app ao abrir: nesse caso começa vazio (dá para restaurar um backup).
     if (jsonString != null) {
-      final Map<String, dynamic> decodificado = jsonDecode(jsonString);
-      _registros = decodificado.map(
-        (key, value) => MapEntry(key, List<String>.from(value)),
-      );
+      try {
+        final Map<String, dynamic> decodificado = jsonDecode(jsonString);
+        _registros = decodificado.map(
+          (key, value) => MapEntry(key, List<String>.from(value)),
+        );
+      } catch (_) {}
     }
 
     if (salvosJson != null) {
-      final Map<String, dynamic> decodSalvos = jsonDecode(salvosJson);
-      _diasSalvos = decodSalvos.map(
-        (key, value) => MapEntry(key, value.toString()),
-      );
+      try {
+        final Map<String, dynamic> decodSalvos = jsonDecode(salvosJson);
+        _diasSalvos = decodSalvos.map(
+          (key, value) => MapEntry(key, value.toString()),
+        );
+      } catch (_) {}
     }
 
     if (faltasLista != null) _diasFalta = faltasLista.toSet();
@@ -185,6 +190,234 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     await prefs.setString('alarme_entrada_hora', _horaAlarmeEntrada);
     await prefs.setBool('alarme_saida_ativo', _alarmeSaidaAtivo);
     await prefs.setString('alarme_saida_hora', _horaAlarmeSaida);
+  }
+
+  // --- BACKUP: todos os dados do app viram um texto que o usuário copia e guarda onde quiser ---
+  static const _marcaBackup = 'ponto_facil_tdah';
+
+  Future<String> _gerarTextoBackup() async {
+    await _salvarDados();
+    final prefs = await SharedPreferences.getInstance();
+    final dados = <String, dynamic>{};
+    for (final chave in prefs.getKeys()) {
+      dados[chave] = prefs.get(chave);
+    }
+    return jsonEncode({
+      'app': _marcaBackup,
+      'versao': 1,
+      'criadoEm': DateTime.now().toIso8601String(),
+      'dados': dados,
+    });
+  }
+
+  // Devolve null se deu certo, ou a mensagem de erro.
+  Future<String?> _restaurarTextoBackup(String texto) async {
+    // Aceita o texto com sobras em volta (ex.: data e nome do WhatsApp ao copiar a mensagem).
+    final inicio = texto.indexOf('{');
+    final fim = texto.lastIndexOf('}');
+    if (inicio < 0 || fim <= inicio) return 'O texto colado não é um backup.';
+    Map<String, dynamic> backup;
+    try {
+      backup = jsonDecode(texto.substring(inicio, fim + 1)) as Map<String, dynamic>;
+    } catch (_) {
+      return 'O texto colado está incompleto ou não é um backup.';
+    }
+    if (backup['app'] != _marcaBackup || backup['dados'] is! Map) {
+      return 'Este texto não é um backup do Ponto Fácil TDAH.';
+    }
+
+    final dados = Map<String, dynamic>.from(backup['dados'] as Map);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.clear();
+    for (final entrada in dados.entries) {
+      final v = entrada.value;
+      if (v is bool) {
+        await prefs.setBool(entrada.key, v);
+      } else if (v is int) {
+        await prefs.setInt(entrada.key, v);
+      } else if (v is double) {
+        await prefs.setDouble(entrada.key, v);
+      } else if (v is String) {
+        await prefs.setString(entrada.key, v);
+      } else if (v is List) {
+        await prefs.setStringList(entrada.key, v.map((e) => e.toString()).toList());
+      }
+    }
+
+    // Zera o que está na memória para não sobrar nada da versão anterior.
+    _registros = {};
+    _diasSalvos = {};
+    _diasFalta = {};
+    _diasSemAlmoco = {};
+    _diasRecessoIsento = {};
+    _ciclosFeriasGozadas = {};
+    await _carregarDados();
+    if (_alarmeEntradaAtivo || _alarmeSaidaAtivo) {
+      await _sincronizarAlarmes();
+    } else {
+      await notificacoesPlugin.cancel(101);
+      await notificacoesPlugin.cancel(102);
+    }
+    return null;
+  }
+
+  void _abrirBackup() {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF1A1A1A),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.save_alt_rounded, color: Colors.amberAccent, size: 24),
+                    SizedBox(width: 10),
+                    Text('Backup dos Dados',
+                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                const Text(
+                  'Seus registros ficam só neste celular. Copie o backup e cole numa conversa '
+                  'com você mesmo no WhatsApp, num e-mail ou no bloco de notas.',
+                  style: TextStyle(color: Colors.white70, height: 1.35),
+                ),
+                const SizedBox(height: 16),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF00C853),
+                    foregroundColor: Colors.black,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                  ),
+                  icon: const Icon(Icons.copy_rounded),
+                  label: const Text('1. Copiar backup',
+                      style: TextStyle(fontWeight: FontWeight.bold)),
+                  onPressed: () async {
+                    final texto = await _gerarTextoBackup();
+                    await Clipboard.setData(ClipboardData(text: texto));
+                    if (!mounted) return;
+                    Navigator.of(sheetContext).pop();
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('📋 Backup copiado! Agora cole e envie para você mesmo.'),
+                        backgroundColor: Color(0xFF00C853),
+                        duration: Duration(seconds: 4),
+                      ),
+                    );
+                  },
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.amberAccent,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                  ),
+                  icon: const Icon(Icons.restore_rounded),
+                  label: const Text('2. Restaurar backup'),
+                  onPressed: () {
+                    Navigator.of(sheetContext).pop();
+                    _abrirRestaurarBackup();
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _abrirRestaurarBackup() {
+    final ctrl = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (dialogContext) {
+        String? erro;
+        bool restaurando = false;
+        return StatefulBuilder(
+          builder: (dialogContext, setDialogState) {
+            return AlertDialog(
+              backgroundColor: const Color(0xFF1E1E1E),
+              title: const Text('Restaurar backup'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text(
+                      'Copie o texto do backup e toque em "Colar". '
+                      'Atenção: os dados atuais do app serão substituídos.',
+                      style: TextStyle(color: Colors.white70),
+                    ),
+                    const SizedBox(height: 10),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.content_paste_rounded),
+                      label: const Text('Colar'),
+                      onPressed: () async {
+                        final clip = await Clipboard.getData(Clipboard.kTextPlain);
+                        setDialogState(() {
+                          ctrl.text = clip?.text ?? '';
+                          erro = null;
+                        });
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: ctrl,
+                      maxLines: 4,
+                      style: const TextStyle(fontSize: 11),
+                      decoration: InputDecoration(
+                        hintText: 'O backup aparece aqui',
+                        errorText: erro,
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: restaurando ? null : () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Cancelar'),
+                ),
+                ElevatedButton(
+                  onPressed: restaurando
+                      ? null
+                      : () async {
+                          setDialogState(() => restaurando = true);
+                          final falha = await _restaurarTextoBackup(ctrl.text);
+                          if (falha != null) {
+                            setDialogState(() {
+                              erro = falha;
+                              restaurando = false;
+                            });
+                            return;
+                          }
+                          if (!mounted) return;
+                          Navigator.of(dialogContext).pop();
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('✅ Backup restaurado!'),
+                              backgroundColor: Color(0xFF00C853),
+                            ),
+                          );
+                        },
+                  child: Text(restaurando ? 'Restaurando...' : 'Restaurar'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
   }
 
   String _chaveData(DateTime data) {
@@ -2432,6 +2665,13 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
             padding: EdgeInsets.zero,
             icon: const Icon(Icons.badge_outlined, color: Color(0xFF40C4FF), size: 22),
             onPressed: () => _abrirDadosColaborador(),
+          ),
+          IconButton(
+            tooltip: 'Backup dos Dados',
+            constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+            padding: EdgeInsets.zero,
+            icon: const Icon(Icons.save_alt_rounded, color: Colors.amberAccent, size: 22),
+            onPressed: _abrirBackup,
           ),
           IconButton(
             tooltip: 'Gerar Relatório PDF',
