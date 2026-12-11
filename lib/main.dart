@@ -84,7 +84,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   String _dataContratacaoStr = ''; // Formato YYYY-MM-DD
   Set<String> _ciclosFeriasGozadas = {}; // Ex: {'1', '2'}
 
-  // Configuração dos 2 alarmes diários
+  // Configuração dos 2 alarmes (segunda a sexta)
   bool _alarmeEntradaAtivo = false;
   String _horaAlarmeEntrada = '08:05';
   bool _alarmeSaidaAtivo = false;
@@ -102,7 +102,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   @override
   void initState() {
     super.initState();
-    _carregarDados();
+    _carregarDados().then((_) => _migrarAlarmesParaDiasUteis());
   }
 
   Future<void> _carregarDados() async {
@@ -162,6 +162,23 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
       _carregando = false;
       _verificarTurnoExtraNaData();
     });
+  }
+
+  // Quem atualizou de uma versão antiga ainda tem alarmes diários (inclusive no fim de semana).
+  // Reagenda uma vez ao abrir, sem pedir permissões de novo.
+  Future<void> _migrarAlarmesParaDiasUteis() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool('alarmes_dias_uteis_v1') == true) return;
+    try {
+      if (_alarmeEntradaAtivo || _alarmeSaidaAtivo) {
+        await _sincronizarAlarmes(pedirPermissoes: false);
+      } else {
+        await _cancelarAlarmes();
+      }
+      await prefs.setBool('alarmes_dias_uteis_v1', true);
+    } catch (_) {
+      // Sem permissão de alarme exato: tenta de novo na próxima abertura.
+    }
   }
 
   Future<void> _salvarDados() async {
@@ -255,8 +272,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     if (_alarmeEntradaAtivo || _alarmeSaidaAtivo) {
       await _sincronizarAlarmes();
     } else {
-      await notificacoesPlugin.cancel(101);
-      await notificacoesPlugin.cancel(102);
+      await _cancelarAlarmes();
     }
     return null;
   }
@@ -1452,19 +1468,35 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
   }
 
   // --- AGENDAMENTO DE ALARMES DE LEMBRETE ---
-  Future<void> _sincronizarAlarmes() async {
-    final androidImpl = notificacoesPlugin
-        .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
-    await androidImpl?.requestNotificationsPermission();
-    await androidImpl?.requestExactAlarmsPermission();
+  // Os lembretes tocam só de segunda a sexta: um agendamento semanal por dia útil.
+  // IDs: entrada 1011..1015 e saída 1021..1025 (o último dígito é o dia da semana, 1 = segunda).
+  // 101 e 102 eram os alarmes diários das versões antigas e também são cancelados.
+  static const List<int> _idsAlarmesAntigos = [101, 102];
 
-    await notificacoesPlugin.cancel(101);
-    await notificacoesPlugin.cancel(102);
+  Future<void> _cancelarAlarmes() async {
+    for (final id in _idsAlarmesAntigos) {
+      await notificacoesPlugin.cancel(id);
+    }
+    for (int dia = DateTime.monday; dia <= DateTime.friday; dia++) {
+      await notificacoesPlugin.cancel(1010 + dia);
+      await notificacoesPlugin.cancel(1020 + dia);
+    }
+  }
+
+  Future<void> _sincronizarAlarmes({bool pedirPermissoes = true}) async {
+    if (pedirPermissoes) {
+      final androidImpl = notificacoesPlugin
+          .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+      await androidImpl?.requestNotificationsPermission();
+      await androidImpl?.requestExactAlarmsPermission();
+    }
+
+    await _cancelarAlarmes();
 
     const androidDetails = AndroidNotificationDetails(
       'canal_alarme_ponto_tdah',
       'Lembretes de Ponto (TDAH)',
-      channelDescription: 'Alarmes diários para não esquecer de lançar e salvar o ponto',
+      channelDescription: 'Alarmes de segunda a sexta para não esquecer de lançar e salvar o ponto',
       importance: Importance.max,
       priority: Priority.max,
       playSound: true,
@@ -1473,45 +1505,46 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     );
     const details = NotificationDetails(android: androidDetails);
 
-    if (_alarmeEntradaAtivo) {
-      final agendamento = _proximaOcorrencia(_horaAlarmeEntrada);
-      await notificacoesPlugin.zonedSchedule(
-        101,
-        '⏰ Hora de lançar a ENTRADA!',
-        'Abra o Ponto Fácil TDAH e registre o início do seu turno.',
-        agendamento,
-        details,
-        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation:
-            UILocalNotificationDateInterpretation.absoluteTime,
-        matchDateTimeComponents: DateTimeComponents.time,
-      );
-    }
-
-    if (_alarmeSaidaAtivo) {
-      final agendamento = _proximaOcorrencia(_horaAlarmeSaida);
-      await notificacoesPlugin.zonedSchedule(
-        102,
-        '⏰ Hora de lançar a SAÍDA e SALVAR o dia!',
-        'Registre sua saída e toque em Salvar Lançamento do Dia.',
-        agendamento,
-        details,
-        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation:
-            UILocalNotificationDateInterpretation.absoluteTime,
-        matchDateTimeComponents: DateTimeComponents.time,
-      );
+    for (int dia = DateTime.monday; dia <= DateTime.friday; dia++) {
+      if (_alarmeEntradaAtivo) {
+        await notificacoesPlugin.zonedSchedule(
+          1010 + dia,
+          '⏰ Hora de lançar a ENTRADA!',
+          'Abra o Ponto Fácil TDAH e registre o início do seu turno.',
+          _proximaOcorrencia(_horaAlarmeEntrada, dia),
+          details,
+          androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
+        );
+      }
+      if (_alarmeSaidaAtivo) {
+        await notificacoesPlugin.zonedSchedule(
+          1020 + dia,
+          '⏰ Hora de lançar a SAÍDA e SALVAR o dia!',
+          'Registre sua saída e toque em Salvar Lançamento do Dia.',
+          _proximaOcorrencia(_horaAlarmeSaida, dia),
+          details,
+          androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
+        );
+      }
     }
   }
 
-  tz.TZDateTime _proximaOcorrencia(String hhmm) {
+  // Próxima vez que o horário hh:mm cai no dia da semana pedido (1 = segunda ... 7 = domingo).
+  tz.TZDateTime _proximaOcorrencia(String hhmm, int diaDaSemana) {
     final partes = hhmm.split(':');
     final h = int.tryParse(partes[0]) ?? 8;
-    final m = int.tryParse(partes[1]) ?? 0;
+    final m = int.tryParse(partes.length > 1 ? partes[1] : '') ?? 0;
     final agora = tz.TZDateTime.now(tz.local);
     var agendada = tz.TZDateTime(tz.local, agora.year, agora.month, agora.day, h, m);
-    if (agendada.isBefore(agora)) {
-      agendada = agendada.add(const Duration(days: 1));
+    while (agendada.weekday != diaDaSemana || agendada.isBefore(agora)) {
+      agendada = tz.TZDateTime(
+          tz.local, agendada.year, agendada.month, agendada.day + 1, h, m);
     }
     return agendada;
   }
@@ -1524,7 +1557,7 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
     const androidDetails = AndroidNotificationDetails(
       'canal_alarme_ponto_tdah',
       'Lembretes de Ponto (TDAH)',
-      channelDescription: 'Alarmes diários para não esquecer de lançar e salvar o ponto',
+      channelDescription: 'Alarmes de segunda a sexta para não esquecer de lançar e salvar o ponto',
       importance: Importance.max,
       priority: Priority.max,
       playSound: true,
@@ -1591,9 +1624,11 @@ class _TelaPontoManualState extends State<TelaPontoManual> {
                     children: [
                       Icon(Icons.alarm_on_rounded, color: Color(0xFF00E676), size: 24),
                       SizedBox(width: 8),
-                      Text(
-                        'Alarmes Diários (Anti-Esquecimento)',
-                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+                      Expanded(
+                        child: Text(
+                          'Alarmes de Seg a Sex (Anti-Esquecimento)',
+                          style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900),
+                        ),
                       ),
                     ],
                   ),
