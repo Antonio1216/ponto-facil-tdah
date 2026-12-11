@@ -70,11 +70,64 @@ jobs:
               open(manifest, "w", encoding="utf-8").write(mtxt)
           PY
       - run: flutter pub add shared_preferences "flutter_local_notifications:^18.0.1" "timezone:^0.9.4" "pdf:^3.11.1" "printing:^5.13.4"
-      - run: |
-          if [ -f ponto.keystore ]; then
-            mkdir -p ~/.android && cp ponto.keystore ~/.android/debug.keystore
+      # Assina sempre com a mesma chave (assinatura/ponto.p12). Sem isso cada build usa uma chave
+      # nova, o Android recusa instalar por cima e é preciso desinstalar, o que apaga os registros.
+      # A senha da chave fica no secret KEYSTORE_PASSWORD do repositório.
+      - name: Configurar chave fixa
+        env:
+          PONTO_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$PONTO_KEYSTORE_PASSWORD" ]; then
+            echo "::warning::Secret KEYSTORE_PASSWORD ausente: este APK usa uma chave temporaria e NAO instala por cima da versao anterior."
+            exit 0
           fi
+          echo "PONTO_KEYSTORE=$GITHUB_WORKSPACE/assinatura/ponto.p12" >> "$GITHUB_ENV"
+          echo "PONTO_KEYSTORE_PASSWORD=$PONTO_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          python3 - << 'PY'
+          import os
+          for path in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
+              if not os.path.exists(path):
+                  continue
+              txt = open(path, encoding="utf-8").read()
+              if path.endswith(".kts"):
+                  bloco = '''    signingConfigs {
+                  create("fixa") {
+                      storeFile = file(System.getenv("PONTO_KEYSTORE"))
+                      storePassword = System.getenv("PONTO_KEYSTORE_PASSWORD")
+                      keyAlias = "ponto"
+                      keyPassword = System.getenv("PONTO_KEYSTORE_PASSWORD")
+                      storeType = "pkcs12"
+                  }
+              }
+          '''
+                  antigo, novo = 'signingConfigs.getByName("debug")', 'signingConfigs.getByName("fixa")'
+              else:
+                  bloco = '''    signingConfigs {
+                  fixa {
+                      storeFile file(System.getenv("PONTO_KEYSTORE"))
+                      storePassword System.getenv("PONTO_KEYSTORE_PASSWORD")
+                      keyAlias "ponto"
+                      keyPassword System.getenv("PONTO_KEYSTORE_PASSWORD")
+                      storeType "pkcs12"
+                  }
+              }
+          '''
+                  antigo, novo = 'signingConfig signingConfigs.debug', 'signingConfig signingConfigs.fixa'
+              assert antigo in txt and "buildTypes {" in txt, "modelo do Gradle mudou: ajuste a assinatura"
+              txt = txt.replace("    buildTypes {", bloco + "    buildTypes {", 1).replace(antigo, novo)
+              open(path, "w", encoding="utf-8").write(txt)
+              print("Assinatura fixa configurada em", path)
+              break
+          else:
+              raise SystemExit("build.gradle nao encontrado")
+          PY
       - run: flutter build apk --release
+      - name: Conferir assinatura do APK
+        if: env.PONTO_KEYSTORE != ''
+        run: |
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | grep -i "SHA-256"
+          "$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | grep -iq "7d5611b56ff34478"
       - uses: actions/upload-artifact@v4
         with:
           name: ponto-tdah-apk
